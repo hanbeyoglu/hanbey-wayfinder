@@ -18,6 +18,7 @@ import {
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { CSS2DObject, CSS2DRenderer } from 'three/examples/jsm/renderers/CSS2DRenderer.js';
 import { MapState } from './map-state';
+import { fitPerspectiveCamera, mapPointToWorld } from './scene-math';
 import type { MapDocument, MapFilter, MapSpace, WayfinderEvent, WayfinderEventListener, WayfinderOptions } from './types';
 
 type SpaceMesh = Mesh<ExtrudeGeometry, MeshStandardMaterial> & { userData: { spaceId: string } };
@@ -39,6 +40,8 @@ export class WayfinderMap {
   private readonly options: Required<WayfinderOptions>;
   private frameId = 0;
   private destroyed = false;
+  private framedBounds: Box3 | null = null;
+  private readonly cameraDirection = new Vector3(0.75, 1, 1);
 
   constructor(private readonly container: HTMLElement, options: WayfinderOptions = {}) {
     this.options = { backgroundColor: options.backgroundColor ?? '#edf0e9', selectedColor: options.selectedColor ?? '#f25f3a', floorColor: options.floorColor ?? '#d9ded5' };
@@ -57,6 +60,7 @@ export class WayfinderMap {
     this.controls.minDistance = 5;
     this.controls.maxDistance = 100;
     this.controls.maxPolarAngle = Math.PI / 2.08;
+    this.controls.addEventListener('start', this.onControlsStart);
     this.scene.add(this.root, new AmbientLight(0xffffff, 1.8));
     const light = new DirectionalLight(0xffffff, 2.2);
     light.position.set(15, 30, 20);
@@ -125,13 +129,7 @@ export class WayfinderMap {
     if (!visible.length) return;
     const bounds = new Box3();
     visible.forEach((mesh) => bounds.expandByObject(mesh));
-    const center = bounds.getCenter(new Vector3());
-    const size = bounds.getSize(new Vector3());
-    const distance = Math.max(size.x, size.z, 8) * 1.45;
-    this.controls.target.copy(center);
-    this.camera.position.set(center.x + distance * 0.75, Math.max(12, distance), center.z + distance);
-    this.camera.lookAt(center);
-    this.controls.update();
+    this.frameBounds(bounds, new Vector3(0.75, 1, 1));
   }
 
   onEvent(listener: WayfinderEventListener): () => void {
@@ -146,6 +144,7 @@ export class WayfinderMap {
     cancelAnimationFrame(this.frameId);
     this.resizeObserver.disconnect();
     this.renderer.domElement.removeEventListener('pointerup', this.onPointerUp);
+    this.controls.removeEventListener('start', this.onControlsStart);
     this.controls.dispose();
     this.clearMapResources();
     this.renderer.dispose();
@@ -175,7 +174,7 @@ export class WayfinderMap {
     element.className = 'wayfinder-label';
     element.textContent = space.label;
     const label = new CSS2DObject(element);
-    label.position.set(point[0], space.height + 0.35, point[1]);
+    label.position.copy(mapPointToWorld(point, space.height + 0.35));
     this.labels.set(space.id, label);
     this.root.add(label);
   }
@@ -205,13 +204,7 @@ export class WayfinderMap {
     this.updateMaterials();
     const mesh = this.meshes.get(space.id)!;
     const bounds = new Box3().setFromObject(mesh);
-    const center = bounds.getCenter(new Vector3());
-    const size = bounds.getSize(new Vector3());
-    const distance = Math.max(size.x, size.z, 3) * 3;
-    this.controls.target.copy(center);
-    this.camera.position.set(center.x + distance * 0.7, center.y + distance, center.z + distance);
-    this.camera.lookAt(center);
-    this.controls.update();
+    this.frameBounds(bounds, new Vector3(0.7, 1, 1), 1.8);
     this.emit({ type: 'selection-changed', spaceId: space.id, storeId: space.storeId ?? null });
   }
 
@@ -259,6 +252,10 @@ export class WayfinderMap {
     if (hit) this.showSpace(hit.object.userData.spaceId as string);
   };
 
+  private readonly onControlsStart = (): void => {
+    this.framedBounds = null;
+  };
+
   private polygonCenter(space: MapSpace): readonly [number, number] {
     const total = space.polygon.reduce(([x, y], point) => [x + point[0], y + point[1]], [0, 0]);
     return [total[0] / space.polygon.length, total[1] / space.polygon.length];
@@ -271,6 +268,15 @@ export class WayfinderMap {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
     this.labelRenderer.setSize(width, height);
+    if (this.framedBounds) this.frameBounds(this.framedBounds, this.cameraDirection);
+  }
+
+  private frameBounds(bounds: Box3, direction: Vector3, padding = 1.15): void {
+    this.framedBounds = bounds.clone();
+    this.cameraDirection.copy(direction).normalize();
+    const center = fitPerspectiveCamera(this.camera, bounds, this.cameraDirection, padding);
+    this.controls.target.copy(center);
+    this.controls.update();
   }
 
   private animate = (): void => {
