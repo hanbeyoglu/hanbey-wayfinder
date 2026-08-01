@@ -1,0 +1,35 @@
+{
+  "name": "@hanbey/wayfinder",
+  "version": "0.1.0",
+  "description": "Framework-independent Three.js indoor mapping core",
+  "type": "module",
+  "main": "./dist/wayfinder.js",
+  "module": "./dist/wayfinder.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/wayfinder.js"
+    },
+    "./style.css": "./dist/wayfinder.css"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.build.json && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "peerDependencies": {
+    "three": ">=0.170.0 <1"
+  },
+  "devDependencies": {
+    "@types/three": "^0.179.0",
+    "jsdom": "^26.1.0",
+    "three": "^0.179.1",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0",
+    "vitest": "^3.2.4"
+  }
+}

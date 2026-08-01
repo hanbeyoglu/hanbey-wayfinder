@@ -1,0 +1,5 @@
+.wayfinder-container { position: relative; overflow: hidden; touch-action: none; }
+.wayfinder-canvas, .wayfinder-label-layer { position: absolute; inset: 0; display: block; }
+.wayfinder-label { padding: 5px 9px; border: 1px solid rgb(255 255 255 / 70%); border-radius: 999px; background: rgb(21 27 23 / 88%); color: #fff; box-shadow: 0 2px 10px rgb(0 0 0 / 16%); font: 600 11px/1 system-ui, sans-serif; white-space: nowrap; transition: opacity 160ms, transform 160ms, background 160ms; }
+.wayfinder-label.is-muted { opacity: .28; }
+.wayfinder-label.is-selected { background: #f25f3a; transform: scale(1.1); }
