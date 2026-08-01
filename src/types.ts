@@ -2,12 +2,14 @@ export type Point2D = readonly [x: number, y: number];
 
 export interface MapCategory { id: string; label: string; color: string; }
 export interface MapBuilding { id: string; venueId: string; label: string; }
-export interface MapFloor { id: string; buildingId: string; label: string; level: number; }
+export interface MapFloor { id: string; buildingId: string; label: string; level: number; unitsPerMeter?: number; }
 export interface SpaceEntrance { id: string; point: Point2D; }
 export interface MapSpace {
   id: string;
   floorId: string;
+  type?: string;
   storeId?: string;
+  externalStoreId?: string;
   label: string;
   categoryId: string;
   polygon: readonly Point2D[];

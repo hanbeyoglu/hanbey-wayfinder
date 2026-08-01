@@ -205,7 +205,7 @@ export class WayfinderMap {
     const mesh = this.meshes.get(space.id)!;
     const bounds = new Box3().setFromObject(mesh);
     this.frameBounds(bounds, new Vector3(0.7, 1, 1), 1.8);
-    this.emit({ type: 'selection-changed', spaceId: space.id, storeId: space.storeId ?? null });
+    this.emit({ type: 'selection-changed', spaceId: space.id, storeId: space.externalStoreId ?? space.storeId ?? null });
   }
 
   private updateVisibility(): void {

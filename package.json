@@ -11,12 +11,17 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/wayfinder.js"
     },
-    "./style.css": "./dist/wayfinder.css"
+    "./style.css": "./dist/wayfinder.css",
+    "./editor": {
+      "types": "./dist/editor/index.d.ts",
+      "import": "./dist/editor.js"
+    },
+    "./editor/style.css": "./dist/editor.css"
   },
   "files": ["dist"],
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.build.json && vite build",
+    "build": "vite build && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"

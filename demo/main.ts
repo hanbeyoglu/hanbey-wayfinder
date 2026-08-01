@@ -6,7 +6,7 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
   <main class="shell">
     <header class="topbar">
       <a class="brand" href="#" aria-label="Hanbey Wayfinder ana sayfa"><span class="brand-mark">H</span><span>hanbey<br><b>wayfinder</b></span></a>
-      <div class="status"><span></span> SDK prototype · v0.1</div>
+      <div class="topbar-actions"><a class="editor-link" href="/editor.html">Map Editor</a><div class="status"><span></span> SDK prototype · v0.1</div></div>
     </header>
     <section class="intro">
       <div><p class="eyebrow">ATLAS CAMPUS · INDOOR MAP</p><h1>Find your way,<br><em>beautifully.</em></h1></div>

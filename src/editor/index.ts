@@ -1,0 +1,10 @@
+export { WayfinderEditor } from './wayfinder-editor';
+export { EditorState, createEmptyMapDocument } from './editor-state';
+export { naturalSizeToPlanSize, planPointToScreen, screenPointToPlan } from './coordinates';
+export { ColorRegionDetector, colorDistance, detectRegions, sampleImageColor, selectBestDetectionAttempt, simplifyContour } from './detect-regions';
+export { LineBoundaryDetector, adaptiveWallMask } from './line-boundary-detector';
+export { analyzePlanImage } from './plan-analysis';
+export type { RegionDetector } from './detect-regions';
+export type { PlanSize, ScreenRect } from './coordinates';
+export type { BackgroundChangeOptions, DetectionCandidate, DetectionConfidence, DetectionDebugLayers, DetectionDebugRadius, DetectionMode, DetectionRequest, DetectionResult, DetectorPreference, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpace, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, PlanImageKind, RegionDetectionOptions, SeparationLine, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
+import './style.css';

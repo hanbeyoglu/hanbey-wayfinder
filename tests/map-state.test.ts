@@ -17,6 +17,14 @@ describe('MapState', () => {
     expect(state.findByStoreId('store-ember')?.id).toBe('n-03');
   });
 
+  it('finds a space by the editor external store reference', () => {
+    const state = new MapState();
+    const document = structuredClone(sampleMap);
+    document.spaces[0]!.externalStoreId = 'cms-store-42';
+    state.load(document);
+    expect(state.findByStoreId('cms-store-42')?.id).toBe('n-01');
+  });
+
   it('selects valid floors and rejects unknown floors', () => {
     const state = new MapState(); state.load(sampleMap);
     state.setFloor('south-l1');

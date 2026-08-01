@@ -1,0 +1,514 @@
+import type { MapDocument, Point2D } from '../types';
+import { screenPointToPlan, naturalSizeToPlanSize, type PlanSize } from './coordinates';
+import { ColorRegionDetector, detectRegions as findRegions, sampleImageColor } from './detect-regions';
+import { EditorState } from './editor-state';
+import { LineBoundaryDetector } from './line-boundary-detector';
+import { analyzePlanImage } from './plan-analysis';
+import type { BackgroundChangeOptions, DetectionCandidate, DetectionRequest, DetectionResult, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, RegionDetectionOptions, SeparationLine, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+interface BackgroundRecord extends EditorBackground {
+  objectUrl: boolean;
+  planSize: PlanSize;
+  imageData?: ImageData;
+  analysis?: PlanImageAnalysis;
+}
+
+export class WayfinderEditor {
+  private readonly state = new EditorState();
+  private readonly listeners = new Set<WayfinderEditorEventListener>();
+  private readonly backgrounds = new Map<string, BackgroundRecord>();
+  private readonly root = document.createElement('div');
+  private readonly svg = document.createElementNS(SVG_NS, 'svg');
+  private readonly inspector = document.createElement('div');
+  private readonly options: Required<WayfinderEditorOptions>;
+  private drawingActive = false;
+  private destroyed = false;
+  private planSize: PlanSize = { width: 100, height: 100 };
+  private view = { x: 0, y: 0, width: 100, height: 100 };
+  private candidates: DetectionCandidate[] = [];
+  private rejectedCandidateIds = new Set<string>();
+  private selectedCandidateId: string | null = null;
+  private visibleConfidences = new Set(['high']);
+  private detectionDebug = false;
+  private debugLayersVisible = new Set<string>();
+  private debugRadius = 0;
+  private drag: { spaceId: string; vertexIndex: number } | null = null;
+  private candidateDrag: { candidateId: string; vertexIndex: number } | null = null;
+  private pan: { x: number; y: number; viewX: number; viewY: number } | null = null;
+  private scaleCalibration: { meters: number; points: Array<readonly [number, number]> } | null = null;
+  private tool: EditorTool = 'select';
+  private shapeDraft: { tool: 'rectangle' | 'ellipse'; start: readonly [number, number]; current: readonly [number, number]; constrain: boolean } | null = null;
+  private detectionSampling: Omit<DetectionRequest, 'samplePoint'> | null = null;
+  private lineSampling: Omit<DetectionRequest, 'samplePoint'> | null = null;
+  private lastSeedCoordinates: { plan: Point2D; pixel: Point2D } | null = null;
+  private lastDetectionRequest: Omit<DetectionRequest, 'samplePoint'> | null = null;
+  private detectionMarker: Point2D | null = null;
+  private detectionLoading = false;
+  private lastDetectionResult: DetectionResult | null = null;
+  private selectedSample: DetectionResult['sample'] | null = null;
+  private detectionError: string | null = null;
+  private seedHistory: Array<{plan:Point2D;pixel:Point2D;fingerprint:string;candidate:DetectionCandidate}> = [];
+  private separationLines: SeparationLine[] = [];
+  private separationDraft: {start:Point2D;current:Point2D;constrain:boolean}|null=null;
+  private separationDrag:{id:string;last:Point2D;before:SeparationLine[]}|null=null;
+  private selectedSeparationId:string|null=null;
+  private separationUndo: SeparationLine[][]=[];
+  private separationRedo: SeparationLine[][]=[];
+  private suggestedLine:{start:Point2D;end:Point2D}|null=null;
+
+  constructor(private readonly container: HTMLElement, options: WayfinderEditorOptions = {}) {
+    this.options = { planExtent: options.planExtent ?? 100 };
+    this.root.className = 'wayfinder-editor';
+    this.root.tabIndex = 0;
+    this.root.innerHTML = `
+      <div class="wayfinder-editor__toolbar" role="toolbar" aria-label="Harita düzenleme araçları">
+        <button type="button" data-tool="select">Seç</button><button type="button" data-tool="polygon">Poligon</button><button type="button" data-tool="rectangle">Dikdörtgen</button><button type="button" data-tool="ellipse">Elips</button><button type="button" data-tool="separation-line">Ayırma çizgisi</button><button type="button" data-tool="pan">Taşı</button>
+        <button type="button" data-action="finish" aria-label="Poligonu tamamla">Tamamla</button>
+        <button type="button" data-action="cancel" aria-label="Çizimi iptal et">İptal</button>
+        <span class="wayfinder-editor__toolbar-spacer"></span>
+        <button type="button" data-action="undo" aria-label="Son işlemi geri al">Geri al</button>
+        <button type="button" data-action="redo" aria-label="İşlemi yinele">Yinele</button>
+        <button type="button" data-action="delete" class="is-danger" aria-label="Seçili alanı sil">Sil</button>
+      </div>
+      <div class="wayfinder-editor__guide" role="status"></div>
+      <div class="wayfinder-editor__workspace">
+        <div class="wayfinder-editor__surface-wrap"></div>
+        <aside class="wayfinder-editor__inspector" aria-label="Selected area properties"></aside>
+      </div>`;
+    this.svg.classList.add('wayfinder-editor__surface');
+    this.svg.setAttribute('role', 'application');
+    this.svg.setAttribute('aria-label', 'Floor plan polygon editor');
+    this.svg.setAttribute('preserveAspectRatio', 'none');
+    this.root.querySelector('.wayfinder-editor__surface-wrap')!.append(this.svg);
+    this.inspector = this.root.querySelector('.wayfinder-editor__inspector')!;
+    this.container.append(this.root);
+    this.root.addEventListener('click', this.onClick);
+    this.root.addEventListener('change', this.onChange);
+    this.root.addEventListener('keydown', this.onKeyDown);
+    this.svg.addEventListener('pointerdown', this.onSurfacePointerDown);
+    this.svg.addEventListener('pointermove', this.onPointerMove);
+    this.svg.addEventListener('pointerup', this.onPointerUp);
+    this.svg.addEventListener('wheel', this.onWheel, { passive: false });
+    this.render();
+  }
+
+  load(document: MapDocument): void {
+    this.assertActive();
+    for (const background of this.backgrounds.values()) if (background.objectUrl) URL.revokeObjectURL(background.url);
+    this.backgrounds.clear();
+    this.state.load(document);
+    this.drawingActive = false;
+    this.applyFloorBackground();
+    this.render();
+    this.emit({ type: 'loaded', mapId: document.mapId });
+  }
+
+  setFloor(floorId: string): void {
+    this.assertActive();
+    this.state.setFloor(floorId);
+    this.drawingActive = false;
+    this.applyFloorBackground();
+    this.render();
+    this.emit({ type: 'floor-changed', floorId });
+    this.emit({ type: 'selection-changed', spaceId: null });
+  }
+
+  async setBackground(source: EditorBackgroundSource, options: BackgroundChangeOptions = {}): Promise<void> {
+    this.assertActive();
+    if (!this.state.floorId) throw new Error('Load a map document first.');
+    const floorId = this.state.floorId;
+    const record = source instanceof File ? await this.backgroundFromFile(source) : this.backgroundFromDescriptor(source);
+    if (this.destroyed) { if (record.objectUrl) URL.revokeObjectURL(record.url); return; }
+    const previous = this.backgrounds.get(floorId);
+    if (previous?.objectUrl) URL.revokeObjectURL(previous.url);
+    this.backgrounds.set(floorId, record);
+    if (options.spaces === 'clear') this.state.clearFloorSpaces();
+    this.candidates = [];
+    this.applyFloorBackground();
+    this.render();
+    this.emit({ type: 'background-changed', floorId, name: record.name ?? null });
+    if (options.spaces === 'clear') this.emitDocumentChange();
+  }
+
+  async detectRegions(options: RegionDetectionOptions): Promise<readonly DetectionCandidate[]> {
+    this.assertActive();
+    const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined;
+    if (!background?.imageData) throw new Error('Otomatik algılama yalnız PNG/JPEG planlarda kullanılabilir.');
+    return this.detectRegionsFromImageData(background.imageData, options, background);
+  }
+
+  async detectRegionsFromImageData(imageData: ImageData, options: RegionDetectionOptions, dimensions: { width: number; height: number; planSize: PlanSize } = { width: imageData.width, height: imageData.height, planSize: this.planSize }): Promise<readonly DetectionCandidate[]> {
+    this.assertActive();
+    const found = await findRegions(imageData, options);
+    const scaleX = dimensions.planSize.width / dimensions.width, scaleY = dimensions.planSize.height / dimensions.height;
+    this.candidates = found.map((candidate) => ({ ...candidate, polygon: candidate.polygon.map(([x, y]) => [x * scaleX, y * scaleY]) })); this.rejectedCandidateIds.clear();
+    this.render();
+    return structuredClone(this.candidates);
+  }
+
+  async detectColorRegions(request: DetectionRequest): Promise<DetectionResult> {
+    const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined;
+    if (!background?.imageData) throw new Error('Otomatik algılama yalnız PNG/JPEG planlarda kullanılabilir.');
+    const result = await new ColorRegionDetector().detect(background.imageData, request), scaleX = background.planSize.width / background.width, scaleY = background.planSize.height / background.height;
+    this.candidates = result.candidates.map((candidate) => ({ ...candidate, polygon: candidate.polygon.map(([x, y]) => [x * scaleX, y * scaleY]) })); this.rejectedCandidateIds.clear(); this.selectedCandidateId = null; this.lastDetectionResult = result; this.detectionLoading = false; this.render();
+    const scaled = { ...result, candidates: structuredClone(this.candidates) }; this.emit({ type: 'detection-completed', result: scaled }); return scaled;
+  }
+  async detectLineRegions(request: DetectionRequest): Promise<DetectionResult> {
+    const background=this.state.floorId?this.backgrounds.get(this.state.floorId):undefined;if(!background?.imageData)throw new Error('Çizgi sınırı algılama yalnız PNG/JPEG planlarda kullanılabilir.');
+    const scaleX=background.planSize.width/background.width,scaleY=background.planSize.height/background.height,effectiveRequest={...request,separationLines:this.separationLines.filter(({floorId})=>floorId===this.state.floorId).map(({start,end})=>({start:[start[0]/scaleX,start[1]/scaleY] as Point2D,end:[end[0]/scaleX,end[1]/scaleY] as Point2D}))},result=await new LineBoundaryDetector().detect(background.imageData,effectiveRequest),rawCandidate=result.candidates[0];
+    if(request.samplePoint&&rawCandidate&&this.lastSeedCoordinates){const radius=result.effectiveTolerance,mask=result.debugLayers?.radii.find((item)=>item.radius===radius)?.seedMask,fingerprint=this.regionMaskFingerprint(mask),collision=this.seedHistory.find((entry)=>Math.hypot(entry.pixel[0]-request.samplePoint![0],entry.pixel[1]-request.samplePoint![1])>20&&(entry.fingerprint===fingerprint||this.candidateIoU(entry.candidate,rawCandidate)>.82));if(collision){rawCandidate.confidence='review';rawCandidate.confidenceScore=Math.min(rawCandidate.confidenceScore,.65);rawCandidate.rejectionReasons=[...rawCandidate.rejectionReasons,'Bu alan başka bir seçimle birleşiyor; açık cephe veya eksik sınır olabilir.'];result.selectionReason='Bu alan başka bir seçimle birleşiyor; açık cephe veya eksik sınır olabilir.';const mx=(collision.plan[0]+this.lastSeedCoordinates.plan[0])/2,my=(collision.plan[1]+this.lastSeedCoordinates.plan[1])/2,dx=this.lastSeedCoordinates.plan[0]-collision.plan[0],dy=this.lastSeedCoordinates.plan[1]-collision.plan[1],length=Math.min(12,Math.hypot(dx,dy)*.35),normal=Math.hypot(dx,dy)||1;this.suggestedLine={start:[mx-dy/normal*length/2,my+dx/normal*length/2],end:[mx+dy/normal*length/2,my-dx/normal*length/2]};}if(!this.seedHistory.some((entry)=>entry.fingerprint===fingerprint))this.seedHistory.push({plan:this.lastSeedCoordinates.plan,pixel:request.samplePoint,fingerprint,candidate:structuredClone(rawCandidate)});}
+    this.candidates=result.candidates.map((candidate)=>({...candidate,polygon:candidate.polygon.map(([x,y])=>[x*scaleX,y*scaleY])}));if(request.samplePoint)this.visibleConfidences=new Set(['high','review','low']);this.debugRadius=result.effectiveTolerance;this.rejectedCandidateIds.clear();this.selectedCandidateId=this.candidates[0]?.id??null;this.lastDetectionResult=result;this.detectionLoading=false;this.detectionError=result.candidates.length?null:result.selectionReason;this.render();const scaled={...result,candidates:structuredClone(this.candidates)};this.emit({type:'detection-completed',result:scaled});return scaled;
+  }
+  get planAnalysis(): PlanImageAnalysis | null { const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined; return background?.analysis ? structuredClone(background.analysis) : null; }
+  async startDetection(request: Omit<DetectionRequest, 'samplePoint'>): Promise<DetectionResult | null> { this.lastDetectionRequest = request; this.detectionError=null; const analysis = this.planAnalysis, useLine = request.detectorPreference === 'line' || request.detectorPreference !== 'color' && analysis?.kind === 'grayscale-line'; if (useLine) { this.startLineSeedSelection(request); return null; } if (request.mode === 'general') return this.detectColorRegions(request); this.detectionSampling = request; this.detectionMarker = null; this.selectedSample = null; this.lastDetectionResult = null; this.svg.classList.add('is-sampling'); this.render(); return null; }
+  startLineSeedSelection(request: Omit<DetectionRequest,'samplePoint'>): void { this.lastDetectionRequest=request;this.lineSampling=request;this.detectionSampling=null;this.candidates=[];this.lastDetectionResult=null;this.lastSeedCoordinates=null;this.detectionMarker=null;this.detectionError=null;this.svg.classList.add('is-sampling');this.render(); }
+  async scanEntirePlan(request: Omit<DetectionRequest,'samplePoint'> = this.lastDetectionRequest!): Promise<DetectionResult>{if(!request)throw new Error('Önce çizgi algılama ayarlarını başlatın.');this.lastDetectionRequest=request;this.lineSampling=null;this.detectionLoading=true;this.svg.classList.remove('is-sampling');this.render();return this.detectLineRegions(request);}
+  repeatSampleSelection(): void { if (!this.lastDetectionRequest) throw new Error('Önce mağaza algılamasını başlatın.'); this.detectionSampling = this.lastDetectionRequest; this.candidates = []; this.rejectedCandidateIds.clear(); this.detectionMarker = null; this.selectedSample = null; this.lastDetectionResult = null; this.detectionLoading = false; this.svg.classList.add('is-sampling'); this.render(); }
+
+  acceptCandidate(candidateId: string, properties: Pick<EditorSpaceUpdate, 'type' | 'categoryId'> = {}): void {
+    const candidate = this.candidates.find(({ id }) => id === candidateId); if (!candidate) throw new Error(`Unknown candidateId "${candidateId}".`);
+    const space = this.state.addSpace(candidate.polygon, properties); this.candidates = this.candidates.filter(({ id }) => id !== candidateId);
+    this.render(); this.emit({ type: 'space-created', space }); this.emitDocumentChange();
+  }
+  rejectCandidate(candidateId: string): void { this.rejectedCandidateIds.add(candidateId); this.selectedCandidateId = null; this.render(); }
+  clearDetection(includeSeparationLines=false): void { this.candidates = []; this.rejectedCandidateIds.clear(); this.selectedCandidateId = null; this.lastDetectionResult = null; this.selectedSample = null; this.detectionMarker = null;this.seedHistory=[];if(includeSeparationLines){this.separationUndo.push(structuredClone(this.separationLines));this.separationLines=[];this.selectedSeparationId=null;} this.render(); }
+  setCandidateConfidenceFilter(confidences: ReadonlyArray<DetectionCandidate['confidence']>): void { this.visibleConfidences = new Set(confidences); this.render(); }
+  acceptAllCandidates(): void { const visible = this.visibleCandidates; if (visible.length > 100) throw new Error('100’den fazla aday topluca onaylanamaz. Filtreleri daraltın.'); for (const id of visible.map(({ id }) => id)) this.acceptCandidate(id); }
+  get detectionCandidates(): readonly DetectionCandidate[] { return structuredClone(this.candidates.filter(({ id }) => !this.rejectedCandidateIds.has(id))); }
+  private get visibleCandidates(): DetectionCandidate[] { return this.candidates.filter(({ id, confidence }) => !this.rejectedCandidateIds.has(id) && this.visibleConfidences.has(confidence)); }
+  setScaleCalibration(pointA: readonly [number, number], pointB: readonly [number, number], meters: number): number { const value = this.state.setFloorScale(pointA, pointB, meters); this.emitDocumentChange(); this.render(); return value; }
+  startScaleCalibration(meters: number): void { if (!Number.isFinite(meters) || meters <= 0) throw new Error('Mesafe pozitif olmalıdır.'); this.scaleCalibration = { meters, points: [] }; this.render(); }
+
+  startPolygon(): void {
+    this.assertActive();
+    this.state.startPolygon();
+    this.drawingActive = true;
+    this.tool = 'polygon';
+    this.render();
+    this.emitDrawing();
+  }
+
+  finishPolygon(): void {
+    this.assertActive();
+    if (!this.drawingActive) throw new Error('Start polygon drawing first.');
+    const space = this.state.finishPolygon();
+    this.drawingActive = false;
+    this.render();
+    this.emit({ type: 'space-created', space });
+    this.emit({ type: 'selection-changed', spaceId: space.id });
+    this.emitDocumentChange();
+  }
+
+  cancelDrawing(): void {
+    this.assertActive();
+    this.state.cancelDrawing();
+    this.drawingActive = false;
+    this.shapeDraft = null;
+    this.render();
+    this.emitDrawing();
+  }
+
+  selectSpace(spaceId: string | null): void {
+    this.assertActive();
+    this.state.selectSpace(spaceId);
+    this.render();
+    this.emit({ type: 'selection-changed', spaceId });
+  }
+
+  updateSpace(spaceId: string, update: EditorSpaceUpdate): void {
+    this.assertActive();
+    const space = this.state.updateSpace(spaceId, update);
+    this.render();
+    this.emit({ type: 'space-updated', space });
+    if (space.id !== spaceId) this.emit({ type: 'selection-changed', spaceId: space.id });
+    this.emitDocumentChange();
+  }
+
+  deleteSpace(spaceId = this.state.selectedSpaceId): void {
+    this.assertActive();
+    if(this.selectedSeparationId){this.separationUndo.push(structuredClone(this.separationLines));this.separationRedo=[];this.separationLines=this.separationLines.filter(({id})=>id!==this.selectedSeparationId);this.selectedSeparationId=null;this.render();void this.rerunSelectedSeed();return;}
+    if (!spaceId) return;
+    this.state.deleteSpace(spaceId);
+    this.render();
+    this.emit({ type: 'space-deleted', spaceId });
+    this.emit({ type: 'selection-changed', spaceId: null });
+    this.emitDocumentChange();
+  }
+
+  undo(): void { this.assertActive();const separation=this.separationUndo.pop();if(separation){this.separationRedo.push(structuredClone(this.separationLines));this.separationLines=separation;this.render();return;} if (this.state.undo()) { this.render(); this.emitDocumentChange(); } }
+  redo(): void { this.assertActive();const separation=this.separationRedo.pop();if(separation){this.separationUndo.push(structuredClone(this.separationLines));this.separationLines=separation;this.render();return;} if (this.state.redo()) { this.render(); this.emitDocumentChange(); } }
+  exportDocument(): MapDocument { this.assertActive(); return this.state.exportDocument(); }
+  exportSessionMetadata():EditorSessionMetadata{return{separationLines:structuredClone(this.separationLines)};}
+
+  onEvent(listener: WayfinderEditorEventListener): () => void {
+    this.assertActive();
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.root.removeEventListener('click', this.onClick);
+    this.root.removeEventListener('change', this.onChange);
+    this.root.removeEventListener('keydown', this.onKeyDown);
+    this.svg.removeEventListener('pointerdown', this.onSurfacePointerDown);
+    this.svg.removeEventListener('pointermove', this.onPointerMove);
+    this.svg.removeEventListener('pointerup', this.onPointerUp);
+    this.svg.removeEventListener('wheel', this.onWheel);
+    for (const background of this.backgrounds.values()) if (background.objectUrl) URL.revokeObjectURL(background.url);
+    this.backgrounds.clear();
+    this.listeners.clear();
+    this.root.remove();
+  }
+
+  private readonly onClick = (event: MouseEvent): void => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const separationElement=target.closest<SVGElement>('[data-separation-id]');if(separationElement?.dataset.separationId){this.selectedSeparationId=separationElement.dataset.separationId;this.render();return;}
+    const spaceElement = target.closest<SVGElement>('[data-space-id]');
+    if (spaceElement?.dataset.spaceId) { this.selectSpace(spaceElement.dataset.spaceId); return; }
+    const candidateElement = target.closest<SVGElement>('[data-candidate-id]'); if (candidateElement?.dataset.candidateId) { this.selectedCandidateId = candidateElement.dataset.candidateId; this.render(); return; }
+    const action = target.closest<HTMLButtonElement>('button[data-action]')?.dataset.action;
+    const tool = target.closest<HTMLButtonElement>('button[data-tool]')?.dataset.tool as EditorTool | undefined; if (tool) { this.setTool(tool); return; }
+    if (action === 'finish' && this.drawingActive && this.state.drawing.length >= 3) this.finishPolygon();
+    if (action === 'cancel') this.cancelDrawing();
+    if (action === 'undo') this.undo();
+    if (action === 'redo') this.redo();
+    if (action === 'delete') this.deleteSpace();
+    if (action === 'clear-detection') this.clearDetection(window.confirm('Ayırma çizgileri de temizlensin mi?\n\nTamam: adaylar ve ayırma çizgileri\nİptal: yalnız adaylar'));
+    if (action === 'toggle-detection-debug') { this.detectionDebug = !this.detectionDebug; if(this.detectionDebug&&!this.debugLayersVisible.size)this.debugLayersVisible.add('contour'); this.render(); }
+    if (action === 'repeat-sample') this.repeatSampleSelection();
+    if (action === 'show-low-confidence') this.setCandidateConfidenceFilter(['high', 'review', 'low']);
+    if (action === 'repeat-line-seed' && this.lastDetectionRequest) this.startLineSeedSelection(this.lastDetectionRequest);
+    if (action === 'scan-similar' && this.lastDetectionRequest) void this.scanEntirePlan(this.lastDetectionRequest);
+    if(action==='accept-separation-suggestion'&&this.suggestedLine){const expanded=this.expandedCollisionLine()??this.suggestedLine;this.addSeparationLine(expanded.start,expanded.end,'suggested');this.suggestedLine=null;void this.rerunSelectedSeed();}
+    if(action==='split-candidate'){this.setTool('separation-line');this.detectionError='Birleşmiş alanı bölmek için iki sınır noktası arasında çizgi çizin.';}
+    if (action === 'accept-all') this.acceptAllCandidates();
+    if (action === 'accept-candidate' && target.closest<HTMLButtonElement>('button')?.dataset.candidateId) this.acceptCandidate(target.closest<HTMLButtonElement>('button')!.dataset.candidateId!, { type: this.root.querySelector<HTMLInputElement>('[data-candidate-property="type"]')?.value, categoryId: this.root.querySelector<HTMLSelectElement>('[data-candidate-property="categoryId"]')?.value });
+    if (action === 'reject-candidate' && target.closest<HTMLButtonElement>('button')?.dataset.candidateId) this.rejectCandidate(target.closest<HTMLButtonElement>('button')!.dataset.candidateId!);
+  };
+
+  setTool(tool: EditorTool): void { this.tool = tool; this.shapeDraft = null; if (tool === 'polygon') { this.startPolygon(); return; } if (this.drawingActive) { this.state.cancelDrawing(); this.drawingActive = false; } this.render(); }
+  private addSeparationLine(start:Point2D,end:Point2D,source:SeparationLine['source']='manual'):void{if(Math.hypot(end[0]-start[0],end[1]-start[1])<.1){this.detectionError='Ayırma çizgisi çok kısa; iki farklı nokta seçin.';this.render();return;}this.separationUndo.push(structuredClone(this.separationLines));this.separationRedo=[];this.separationLines.push({id:`separation-${Date.now()}-${this.separationLines.length+1}`,floorId:this.state.floorId!,start,end,source});this.render();}
+  private async rerunSelectedSeed():Promise<void>{if(!this.lastDetectionRequest||!this.lastSeedCoordinates)return;const previousCandidates=structuredClone(this.candidates),previousResult=this.lastDetectionResult;this.detectionLoading=true;this.render();const result=await this.detectLineRegions({...this.lastDetectionRequest,samplePoint:this.lastSeedCoordinates.pixel});if(!result.candidates.length){const previousLines=this.separationUndo.pop();if(previousLines)this.separationLines=previousLines;this.candidates=previousCandidates;this.lastDetectionResult=previousResult;this.detectionError='Bölme geçerli kapalı bölgeler üretmedi; önceki aday korundu.';this.render();}}
+
+  private readonly onChange = (event: Event): void => {
+    const input = event.target;
+    if(input instanceof HTMLInputElement&&input.dataset.debugLayer){input.checked?this.debugLayersVisible.add(input.dataset.debugLayer):this.debugLayersVisible.delete(input.dataset.debugLayer);this.render();return;}
+    if(input instanceof HTMLSelectElement&&input.dataset.debugRadius){this.debugRadius=Number(input.value);this.render();return;}
+    if (input instanceof HTMLInputElement && input.dataset.confidenceFilter) { const selected = [...this.root.querySelectorAll<HTMLInputElement>('[data-confidence-filter]:checked')].map(({ dataset }) => dataset.confidenceFilter as DetectionCandidate['confidence']); this.setCandidateConfidenceFilter(selected); return; }
+    if (!(input instanceof HTMLInputElement) || !input.dataset.field || !this.state.selectedSpaceId) return;
+    const value = input.dataset.field === 'height' ? Number(input.value) : input.value;
+    this.updateSpace(this.state.selectedSpaceId, { [input.dataset.field]: value } as EditorSpaceUpdate);
+  };
+
+  private readonly onKeyDown = (event: KeyboardEvent): void => {
+    const editingText = event.target instanceof HTMLInputElement;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
+      event.preventDefault();
+      event.shiftKey ? this.redo() : this.undo();
+      return;
+    }
+    if (!editingText && event.target instanceof SVGElement && event.target.dataset.spaceId && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault(); this.selectSpace(event.target.dataset.spaceId); return;
+    }
+    if (editingText) return;
+    if (event.key === 'Escape') { event.preventDefault(); this.cancelDrawing(); }
+    if (event.key === 'Enter' && this.drawingActive && this.state.drawing.length >= 3) { event.preventDefault(); this.finishPolygon(); }
+    if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); this.deleteSpace(); }
+  };
+
+  private readonly onSurfacePointerDown = (event: PointerEvent): void => {
+    const target = event.target instanceof Element ? event.target : null;
+    if(target?.hasAttribute('data-separation-id')){const id=target.getAttribute('data-separation-id')!;this.selectedSeparationId=id;this.separationDrag={id,last:this.eventPlanPoint(event),before:structuredClone(this.separationLines)};this.svg.setPointerCapture?.(event.pointerId);return;}
+    if (target?.hasAttribute('data-candidate-vertex')) { this.candidateDrag = { candidateId: target.getAttribute('data-candidate-id')!, vertexIndex: Number(target.getAttribute('data-candidate-vertex')) }; this.svg.setPointerCapture?.(event.pointerId); return; }
+    if (target?.getAttribute('data-drawing-index') === '0' && this.state.drawing.length >= 3) { this.finishPolygon(); return; }
+    if (target?.hasAttribute('data-vertex-index')) { this.drag = { spaceId: target.getAttribute('data-space-id')!, vertexIndex: Number(target.getAttribute('data-vertex-index')) }; this.svg.setPointerCapture?.(event.pointerId); return; }
+    if (event.button === 1 || event.altKey || (this.tool === 'pan' && event.button === 0)) { this.pan = { x: event.clientX, y: event.clientY, viewX: this.view.x, viewY: this.view.y }; this.svg.setPointerCapture?.(event.pointerId); event.preventDefault(); return; }
+    if (this.scaleCalibration && event.button === 0) { this.scaleCalibration.points.push(this.eventPlanPoint(event)); if (this.scaleCalibration.points.length === 2) { const [a, b] = this.scaleCalibration.points; this.setScaleCalibration(a!, b!, this.scaleCalibration.meters); this.scaleCalibration = null; } this.render(); return; }
+    if(this.lineSampling&&event.button===0){const background=this.state.floorId?this.backgrounds.get(this.state.floorId):undefined,planPoint=this.eventPlanPoint(event),request=this.lineSampling;this.lineSampling=null;this.detectionMarker=planPoint;this.detectionLoading=true;this.svg.classList.remove('is-sampling');if(background){const pixelPoint:Point2D=[planPoint[0]*background.width/background.planSize.width,planPoint[1]*background.height/background.planSize.height];this.lastSeedCoordinates={plan:planPoint,pixel:pixelPoint};void this.detectLineRegions({...request,samplePoint:pixelPoint}).catch((error:unknown)=>{this.detectionLoading=false;this.detectionError=error instanceof Error?error.message:'Çizgi algılama başarısız';this.render();});}this.render();return;}
+    if (this.detectionSampling && event.button === 0) { const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined, planPoint = this.eventPlanPoint(event), request = this.detectionSampling; this.detectionSampling = null; this.detectionMarker = planPoint; this.detectionLoading = true; this.svg.classList.remove('is-sampling'); if (background) { const samplePoint: Point2D = [planPoint[0] * background.width / background.planSize.width, planPoint[1] * background.height / background.planSize.height]; if (background.imageData) this.selectedSample = { ...sampleImageColor(background.imageData, samplePoint, request.sampleRadius ?? 3), point: samplePoint }; void this.detectColorRegions({ ...request, samplePoint }).catch((error:unknown)=>{this.detectionLoading=false;this.detectionError=error instanceof Error?error.message:'Algılama başarısız';this.render();}); } this.render(); return; }
+    if ((this.tool === 'rectangle' || this.tool === 'ellipse') && event.button === 0) { const point = this.eventPlanPoint(event); this.shapeDraft = { tool: this.tool, start: point, current: point, constrain: event.shiftKey }; this.svg.setPointerCapture?.(event.pointerId); this.render(); return; }
+    if(this.tool==='separation-line'&&event.button===0){const point=this.eventPlanPoint(event);this.separationDraft={start:point,current:point,constrain:event.shiftKey};this.svg.setPointerCapture?.(event.pointerId);this.render();return;}
+    if (!this.drawingActive || this.tool !== 'polygon' || event.button !== 0 || target?.closest('[data-space-id]')) return;
+    const rect = this.svg.getBoundingClientRect();
+    const point = screenPointToPlan(event.clientX, event.clientY, rect, { width: this.view.width, height: this.view.height }).map((value, index) => value + (index === 0 ? this.view.x : this.view.y)) as [number, number];
+    this.state.addPoint(point);
+    this.render();
+    this.emitDrawing();
+  };
+
+  private readonly onPointerMove = (event: PointerEvent): void => {
+    if(this.separationDrag){const point=this.eventPlanPoint(event),dx=point[0]-this.separationDrag.last[0],dy=point[1]-this.separationDrag.last[1],line=this.separationLines.find(({id})=>id===this.separationDrag!.id);if(line){line.start=[line.start[0]+dx,line.start[1]+dy];line.end=[line.end[0]+dx,line.end[1]+dy];this.separationDrag.last=point;this.render();}return;}
+    if (this.pan) { const rect = this.svg.getBoundingClientRect(); this.view.x = this.pan.viewX - (event.clientX - this.pan.x) / rect.width * this.view.width; this.view.y = this.pan.viewY - (event.clientY - this.pan.y) / rect.height * this.view.height; this.renderViewBox(); return; }
+    if (this.shapeDraft) { this.shapeDraft.current = this.eventPlanPoint(event); this.shapeDraft.constrain = event.shiftKey; this.render(); return; }
+    if(this.separationDraft){let point=this.eventPlanPoint(event);if(event.shiftKey){const dx=point[0]-this.separationDraft.start[0],dy=point[1]-this.separationDraft.start[1];point=Math.abs(dx)>=Math.abs(dy)?[point[0],this.separationDraft.start[1]]:[this.separationDraft.start[0],point[1]];}this.separationDraft.current=point;this.separationDraft.constrain=event.shiftKey;this.render();return;}
+    if (this.candidateDrag) { const candidate = this.candidates.find(({ id }) => id === this.candidateDrag!.candidateId), point = this.eventPlanPoint(event); if (candidate) candidate.polygon = candidate.polygon.map((p, index) => index === this.candidateDrag!.vertexIndex ? point : p); this.render(); return; }
+    if (!this.drag) return;
+    const point = this.eventPlanPoint(event); const space = this.state.selectedSpace; if (!space || space.id !== this.drag.spaceId) return;
+    const polygon = space.polygon.map((p, i) => i === this.drag!.vertexIndex ? point : p);
+    this.svg.querySelector<SVGPolygonElement>(`[data-space-id="${space.id}"]`)?.setAttribute('points', polygon.map(([x, y]) => `${x},${y}`).join(' '));
+    const handle = this.svg.querySelector<SVGCircleElement>(`[data-space-id="${space.id}"][data-vertex-index="${this.drag.vertexIndex}"]`); handle?.setAttribute('cx', String(point[0])); handle?.setAttribute('cy', String(point[1]));
+  };
+  private readonly onPointerUp = (event: PointerEvent): void => { if(this.separationDrag){this.separationUndo.push(this.separationDrag.before);this.separationRedo=[];this.separationDrag=null;void this.rerunSelectedSeed();}if (this.drag) { const updated = this.state.moveVertex(this.drag.spaceId, this.drag.vertexIndex, this.eventPlanPoint(event)); this.drag = null; this.render(); this.emit({ type: 'space-updated', space: updated }); this.emitDocumentChange(); } this.candidateDrag = null; if (this.shapeDraft) { const polygon = this.shapePolygon(this.shapeDraft); this.shapeDraft = null; if (Math.abs(polygon[1]![0] - polygon[0]![0]) > .01) { const space = this.state.addSpace(polygon); this.emit({ type: 'space-created', space }); this.emitDocumentChange(); } this.render(); }if(this.separationDraft){const {start,current}=this.separationDraft;this.separationDraft=null;this.addSeparationLine(start,current);void this.rerunSelectedSeed();} this.pan = null; this.svg.releasePointerCapture?.(event.pointerId); };
+  private readonly onWheel = (event: WheelEvent): void => { event.preventDefault(); const point = this.eventPlanPoint(event); const factor = event.deltaY > 0 ? 1.15 : 0.87; const width = Math.min(this.planSize.width * 4, Math.max(this.planSize.width * .08, this.view.width * factor)); const height = width * this.view.height / this.view.width; const rx = (point[0] - this.view.x) / this.view.width, ry = (point[1] - this.view.y) / this.view.height; this.view = { x: point[0] - rx * width, y: point[1] - ry * height, width, height }; this.renderViewBox(); };
+  private eventPlanPoint(event: Pick<PointerEvent, 'clientX' | 'clientY'>): [number, number] { const rect = this.svg.getBoundingClientRect(); const local = screenPointToPlan(event.clientX, event.clientY, rect, { width: this.view.width, height: this.view.height }); return [local[0] + this.view.x, local[1] + this.view.y]; }
+
+  private render(): void {
+    this.renderViewBox();
+    this.svg.style.aspectRatio = `${this.planSize.width} / ${this.planSize.height}`;
+    const nodes: SVGElement[] = [];
+    const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined;
+    if (background) {
+      const image = document.createElementNS(SVG_NS, 'image');
+      image.setAttribute('href', background.url);
+      image.setAttribute('width', String(this.planSize.width));
+      image.setAttribute('height', String(this.planSize.height));
+      image.setAttribute('preserveAspectRatio', 'none');
+      nodes.push(image);
+    }
+    const debug=this.lastDetectionResult?.debugLayers,debugRadius=debug?.radii.find(({radius})=>radius===this.debugRadius)??debug?.radii[0];if(this.detectionDebug&&debug&&debugRadius){for(const [key,mask,color] of [['wall',debugRadius.wallMask,[220,38,38,150]],['added',debugRadius.addedMask,[245,158,11,150]],['free',debugRadius.freeMask,[37,99,235,45]],['seed',debugRadius.seedMask,[16,185,129,130]]] as const){if(mask&&this.debugLayersVisible.has(key)){const image=document.createElementNS(SVG_NS,'image');image.setAttribute('href',this.maskDataUrl(mask,debug.width,debug.height,color));image.setAttribute('width',String(this.planSize.width));image.setAttribute('height',String(this.planSize.height));image.setAttribute('preserveAspectRatio','none');image.setAttribute('class','wayfinder-editor__debug-mask');nodes.push(image);}}}
+    for(const line of this.separationLines.filter(({floorId})=>floorId===this.state.floorId)){const element=document.createElementNS(SVG_NS,'line');element.setAttribute('x1',String(line.start[0]));element.setAttribute('y1',String(line.start[1]));element.setAttribute('x2',String(line.end[0]));element.setAttribute('y2',String(line.end[1]));element.setAttribute('class',`wayfinder-editor__separation${line.id===this.selectedSeparationId?' is-selected':''}`);element.dataset.separationId=line.id;nodes.push(element);}
+    if(this.suggestedLine){const shown=this.expandedCollisionLine()??this.suggestedLine,line=document.createElementNS(SVG_NS,'line');line.setAttribute('x1',String(shown.start[0]));line.setAttribute('y1',String(shown.start[1]));line.setAttribute('x2',String(shown.end[0]));line.setAttribute('y2',String(shown.end[1]));line.setAttribute('class','wayfinder-editor__separation-suggestion');nodes.push(line);}
+    if(this.detectionDebug)for(const entry of this.seedHistory){const marker=document.createElementNS(SVG_NS,'circle');marker.setAttribute('cx',String(entry.plan[0]));marker.setAttribute('cy',String(entry.plan[1]));marker.setAttribute('r','.9');marker.setAttribute('class','wayfinder-editor__history-seed');nodes.push(marker);}
+    if (this.detectionMarker) { const marker = document.createElementNS(SVG_NS, 'circle'); marker.setAttribute('cx', String(this.detectionMarker[0])); marker.setAttribute('cy', String(this.detectionMarker[1])); marker.setAttribute('r', '1.2'); marker.setAttribute('class', 'wayfinder-editor__sample-marker'); nodes.push(marker); }
+    if (this.detectionSampling||this.lineSampling) { const overlay = document.createElementNS(SVG_NS, 'text'); overlay.setAttribute('x', String(this.view.x + this.view.width / 2)); overlay.setAttribute('y', String(this.view.y + this.view.height * .08)); overlay.setAttribute('text-anchor', 'middle'); overlay.setAttribute('class', 'wayfinder-editor__sample-overlay'); overlay.textContent = this.lineSampling?'Bulmak istediğiniz mağazanın boş iç kısmına tıklayın. Duvar, yazı veya kolon seçmeyin.':'Örnek mağazanın boş dolgu alanına tıklayın'; nodes.push(overlay); }
+    for (const space of this.state.visibleSpaces) {
+      const polygon = document.createElementNS(SVG_NS, 'polygon');
+      polygon.setAttribute('points', space.polygon.map(([x, y]) => `${x},${y}`).join(' '));
+      polygon.setAttribute('class', `wayfinder-editor__space${space.id === this.state.selectedSpaceId ? ' is-selected' : ''}`);
+      polygon.dataset.spaceId = space.id;
+      polygon.setAttribute('tabindex', '0');
+      polygon.setAttribute('role', 'button');
+      polygon.setAttribute('aria-label', `Select ${space.label}`);
+      nodes.push(polygon);
+      if (space.id === this.state.selectedSpaceId) space.polygon.forEach(([x, y], index) => { const handle = document.createElementNS(SVG_NS, 'circle'); handle.setAttribute('cx', String(x)); handle.setAttribute('cy', String(y)); handle.setAttribute('r', '0.8'); handle.setAttribute('class', 'wayfinder-editor__vertex'); handle.setAttribute('data-space-id', space.id); handle.setAttribute('data-vertex-index', String(index)); nodes.push(handle); });
+    }
+    for (const candidate of this.visibleCandidates) { const polygon = document.createElementNS(SVG_NS, 'polygon'); polygon.setAttribute('points', candidate.polygon.map(([x, y]) => `${x},${y}`).join(' ')); polygon.setAttribute('class', `wayfinder-editor__candidate confidence-${candidate.confidence}${candidate.id === this.selectedCandidateId ? ' is-selected' : ''}`); polygon.setAttribute('data-candidate-id', candidate.id); nodes.push(polygon); if (candidate.id === this.selectedCandidateId) candidate.polygon.forEach(([x, y], index) => { const point = document.createElementNS(SVG_NS, 'circle'); point.setAttribute('cx', String(x)); point.setAttribute('cy', String(y)); point.setAttribute('r', '.65'); point.setAttribute('class', 'wayfinder-editor__candidate-vertex'); point.setAttribute('data-candidate-id', candidate.id); point.setAttribute('data-candidate-vertex', String(index)); nodes.push(point); }); }
+    if(this.detectionDebug&&this.debugLayersVisible.has('contour'))for(const candidate of this.visibleCandidates){const contour=document.createElementNS(SVG_NS,'polygon');contour.setAttribute('points',candidate.polygon.map(([x,y])=>`${x},${y}`).join(' '));contour.setAttribute('class','wayfinder-editor__debug-contour');nodes.push(contour);}
+    if (this.shapeDraft) { const preview = document.createElementNS(SVG_NS, 'polygon'); preview.setAttribute('points', this.shapePolygon(this.shapeDraft).map(([x, y]) => `${x},${y}`).join(' ')); preview.setAttribute('class', 'wayfinder-editor__shape-preview'); nodes.push(preview); }
+    if(this.separationDraft){const preview=document.createElementNS(SVG_NS,'line');preview.setAttribute('x1',String(this.separationDraft.start[0]));preview.setAttribute('y1',String(this.separationDraft.start[1]));preview.setAttribute('x2',String(this.separationDraft.current[0]));preview.setAttribute('y2',String(this.separationDraft.current[1]));preview.setAttribute('class','wayfinder-editor__separation-preview');nodes.push(preview);}
+    if (this.drawingActive && this.state.drawing.length) {
+      const polyline = document.createElementNS(SVG_NS, 'polyline');
+      polyline.setAttribute('points', this.state.drawing.map(([x, y]) => `${x},${y}`).join(' '));
+      polyline.setAttribute('class', 'wayfinder-editor__active-line');
+      nodes.push(polyline);
+      this.state.drawing.forEach(([x, y], index) => {
+        const point = document.createElementNS(SVG_NS, 'circle');
+        point.setAttribute('cx', String(x)); point.setAttribute('cy', String(y)); point.setAttribute('r', '0.75');
+        point.setAttribute('class', `wayfinder-editor__point${index === 0 && this.state.drawing.length >= 3 ? ' can-finish' : ''}`);
+        point.setAttribute('data-drawing-index', String(index));
+        nodes.push(point);
+      });
+    }
+    this.svg.replaceChildren(...nodes);
+    this.renderInspector();
+    this.setButtonState('finish', !this.drawingActive || this.state.drawing.length < 3);
+    this.setButtonState('cancel', !this.drawingActive);
+    this.setButtonState('undo', !this.state.canUndo);
+    this.setButtonState('redo', !this.state.canRedo);
+    this.setButtonState('delete', !this.state.selectedSpaceId && !this.selectedSeparationId);
+    const guide = this.root.querySelector<HTMLElement>('.wayfinder-editor__guide')!;
+    guide.textContent = this.drawingActive ? `Mağazanın köşelerine sırayla tıklayın · ${this.state.drawing.length} nokta · İlk noktaya tıklayarak veya Tamamla ile bitirin.` : `Tekerlekle yakınlaştırın, Alt+sürükle ile planı taşıyın. ${this.state.floorId && this.state.document?.floors.find(({ id }) => id === this.state.floorId)?.unitsPerMeter ? 'Ölçek metre olarak tanımlı.' : 'Ölçek tanımlı değil; koordinatlar plan birimidir.'}`;
+    if (this.scaleCalibration) guide.textContent = `Gerçek mesafesi ${this.scaleCalibration.meters} m olan iki noktayı seçin · ${this.scaleCalibration.points.length}/2 nokta.`;
+    if (this.detectionSampling) guide.textContent = 'Örnek bir mağaza/alan dolgusunun içine tıklayın. Teknik çizgi veya yazı seçmeyin.';
+    if(this.lineSampling)guide.textContent='Bulmak istediğiniz mağazanın boş iç kısmına tıklayın. Duvar, yazı veya kolon seçmeyin.';
+    if (this.detectionLoading) guide.textContent = this.lastDetectionRequest?.detectorPreference === 'line' || this.planAnalysis?.kind === 'grayscale-line' && this.lastDetectionRequest?.detectorPreference !== 'color' ? 'Çizgi sınırları ve kapalı alanlar analiz ediliyor…' : 'Renk seçildi, alanlar analiz ediliyor…';
+    if (this.detectionError) guide.textContent = this.detectionError;
+    if (this.shapeDraft) { const dx = Math.abs(this.shapeDraft.current[0] - this.shapeDraft.start[0]), dy = Math.abs(this.shapeDraft.current[1] - this.shapeDraft.start[1]); guide.textContent = `${this.shapeDraft.tool === 'rectangle' ? 'Dikdörtgen' : 'Elips'} · ${dx.toFixed(1)} × ${dy.toFixed(1)} plan birimi${this.shapeDraft.constrain ? ' · Shift oranı kilitli' : ''}`; }
+    if(this.separationDraft)guide.textContent=`Ayırma çizgisi · ${Math.hypot(this.separationDraft.current[0]-this.separationDraft.start[0],this.separationDraft.current[1]-this.separationDraft.start[1]).toFixed(1)} plan birimi${this.separationDraft.constrain?' · Shift açı kilitli':''}`;
+    this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((button) => button.classList.toggle('is-active', button.dataset.tool === this.tool));
+  }
+
+  private shapePolygon(draft: NonNullable<WayfinderEditor['shapeDraft']>): Array<readonly [number, number]> { let dx = draft.current[0] - draft.start[0], dy = draft.current[1] - draft.start[1]; if (draft.constrain) { const size = Math.max(Math.abs(dx), Math.abs(dy)); dx = Math.sign(dx || 1) * size; dy = Math.sign(dy || 1) * size; } if (draft.tool === 'rectangle') return [draft.start, [draft.start[0] + dx, draft.start[1]], [draft.start[0] + dx, draft.start[1] + dy], [draft.start[0], draft.start[1] + dy]]; const cx = draft.start[0] + dx / 2, cy = draft.start[1] + dy / 2, rx = Math.abs(dx / 2), ry = Math.abs(dy / 2); return Array.from({ length: 16 }, (_, i) => [cx + Math.cos(i / 16 * Math.PI * 2) * rx, cy + Math.sin(i / 16 * Math.PI * 2) * ry] as const); }
+
+  private renderViewBox(): void { this.svg.setAttribute('viewBox', `${this.view.x} ${this.view.y} ${this.view.width} ${this.view.height}`); }
+
+  private renderInspector(): void {
+    const space = this.state.selectedSpace;
+    if (!space) this.inspector.innerHTML = '<p class="wayfinder-editor__empty"><strong>Alan seçilmedi</strong><span>Düzenlemek için bir alan çizin veya seçin.</span></p>';
+    else {
+    const fields: Array<[keyof EditorSpaceUpdate, string, string]> = [
+      ['id', 'ID', 'text'], ['label', 'Label', 'text'], ['type', 'Type', 'text'], ['categoryId', 'Category ID', 'text'],
+      ['externalStoreId', 'External store ID', 'text'], ['height', 'Height', 'number']
+    ];
+    this.inspector.replaceChildren();
+    const heading = document.createElement('h2'); heading.textContent = 'Alan bilgileri'; this.inspector.append(heading);
+    for (const [field, labelText, type] of fields) {
+      const label = document.createElement('label'); label.textContent = labelText;
+      const input = document.createElement('input'); input.type = type; input.dataset.field = field;
+      input.value = String(space[field] ?? ''); input.setAttribute('aria-label', labelText);
+      if (type === 'number') { input.min = '0.1'; input.step = '0.1'; }
+      label.append(input); this.inspector.append(label);
+    }
+    }
+    if (this.detectionCandidates.length || this.lastDetectionResult || this.selectedSample) {
+      const section = document.createElement('section'); section.className = 'wayfinder-editor__candidates';
+      const visible = this.visibleCandidates, heading = document.createElement('h2'); heading.textContent = `Önerilen alanlar (${visible.length}/${this.detectionCandidates.length})`; section.append(heading);
+      const selectedSample = this.lastDetectionResult?.sample ?? this.selectedSample; if (selectedSample) { const summary = document.createElement('p'), swatch = document.createElement('span'); swatch.className = 'wayfinder-editor__swatch'; swatch.style.backgroundColor = `rgb(${selectedSample.mean.join(',')})`; summary.append(swatch, ` RGB ${selectedSample.mean.map(Math.round).join(', ')} · varyans ${selectedSample.variance.toFixed(1)}${this.lastDetectionResult ? ` · etkili tolerans ${this.lastDetectionResult.effectiveTolerance}` : ' · analiz ediliyor…'}`); section.append(summary); }
+      if (this.lastDetectionResult) { const result = this.lastDetectionResult, summary = document.createElement('p'), high = result.candidates.filter(({ confidence }) => confidence === 'high').length, review = result.candidates.filter(({ confidence }) => confidence === 'review').length; summary.textContent = `${high} doğrudan incelenecek aday · ${review} ek kontrol adayı · düşük güvenliler gizli. ${result.selectionReason}`; section.append(summary); }
+      if(this.lastSeedCoordinates){const coordinates=document.createElement('code');coordinates.textContent=`Plan: ${this.lastSeedCoordinates.plan.map((value)=>value.toFixed(2)).join(', ')} · Piksel: ${this.lastSeedCoordinates.pixel.map((value)=>value.toFixed(1)).join(', ')}`;section.append(coordinates);const repeat=document.createElement('button');repeat.type='button';repeat.dataset.action='repeat-line-seed';repeat.textContent='Başka nokta seç';section.append(repeat);if(this.candidates.length){const scan=document.createElement('button');scan.type='button';scan.dataset.action='scan-similar';scan.textContent='Benzer kapalı alanları tüm planda tara';section.append(scan);}}
+      if(this.suggestedLine){const accept=document.createElement('button');accept.type='button';accept.dataset.action='accept-separation-suggestion';accept.textContent='Önerilen cephe çizgisini uygula';section.append(accept);}
+      if(this.lastSeedCoordinates&&this.candidates.length){const split=document.createElement('button');split.type='button';split.dataset.action='split-candidate';split.textContent='Bu alanı böl';section.append(split);}
+      const reliable = this.candidates.filter(({ confidence }) => confidence !== 'low').length; if (!reliable) { const empty = document.createElement('p'); empty.className = 'wayfinder-editor__detection-empty'; empty.textContent = 'Güvenilir mağaza alanı bulunamadı. Örnek noktayı boş dolgu alanından tekrar seçin veya otomatik toleransı kullanın.'; section.append(empty); for (const [action, text] of [['repeat-sample', 'Örnek seçimini tekrarla'], ['show-low-confidence', 'Düşük güvenlileri göster']] as const) { const button = document.createElement('button'); button.type = 'button'; button.dataset.action = action; button.textContent = text; section.append(button); } }
+      const filters = document.createElement('div'); filters.className = 'wayfinder-editor__confidence-filters'; for (const [confidence, label] of [['high', 'Yüksek'], ['review', 'Kontrol gerekli'], ['low', 'Düşük']] as const) { const chip = document.createElement('label'), input = document.createElement('input'); input.type = 'checkbox'; input.dataset.confidenceFilter = confidence; input.checked = this.visibleConfidences.has(confidence); chip.append(input, label); filters.append(chip); } section.append(filters);
+      const typeLabel = document.createElement('label'); typeLabel.textContent = 'Onay türü'; const typeInput = document.createElement('input'); typeInput.dataset.candidateProperty = 'type'; typeInput.value = 'retail'; typeLabel.append(typeInput); section.append(typeLabel);
+      const categoryLabel = document.createElement('label'); categoryLabel.textContent = 'Kategori'; const categorySelect = document.createElement('select'); categorySelect.dataset.candidateProperty = 'categoryId'; for (const category of this.state.document?.categories ?? []) categorySelect.add(new Option(category.label, category.id)); categoryLabel.append(categorySelect); section.append(categoryLabel);
+      const all = document.createElement('button'); all.type = 'button'; all.dataset.action = 'accept-all'; all.textContent = visible.length > 100 ? 'Filtreyi daraltın (100+)' : 'Görünenleri onayla'; all.disabled = visible.length > 100; section.append(all);
+      const clear = document.createElement('button'); clear.type = 'button'; clear.dataset.action = 'clear-detection'; clear.textContent = 'Algılamayı temizle'; section.append(clear);
+      const debug = document.createElement('button'); debug.type = 'button'; debug.dataset.action = 'toggle-detection-debug'; debug.setAttribute('aria-pressed', String(this.detectionDebug)); debug.textContent = this.detectionDebug ? 'Teknik nedenleri gizle' : 'Teknik nedenleri göster'; section.append(debug);
+      if(this.detectionDebug&&this.lastDetectionResult?.debugLayers){const technical=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent='Teknik görünüm';technical.append(legend);const radius=document.createElement('select');radius.dataset.debugRadius='true';for(const item of this.lastDetectionResult.debugLayers.radii)radius.add(new Option(`${item.radius} px kapatma`,String(item.radius),false,item.radius===this.debugRadius));technical.append(radius);for(const [key,label] of [['wall','Eşiklenmiş duvar maskesi'],['added','Kapatma ile eklenen pikseller'],['free','Serbest alan maskesi'],['seed','Seed flood-fill bölgesi'],['contour','Son dış kontur']] as const){const item=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.dataset.debugLayer=key;input.checked=this.debugLayersVisible.has(key);item.append(input,label);technical.append(item);}section.append(technical);}
+      for (const candidate of visible) { const row = document.createElement('div'); row.textContent = `${candidate.id} · ${candidate.pixelArea} px · ${candidate.confidence === 'high' ? 'yüksek' : candidate.confidence === 'review' ? 'kontrol gerekli' : 'düşük'}`; const reasons = candidate.rejectionReasons.join(' · ') || 'Filtre sorunu yok'; row.title = reasons; if (this.detectionDebug) { const detail = document.createElement('small'); detail.textContent = ` · ${reasons}`; row.append(detail); } for (const [action, text] of [['accept-candidate', 'Onayla'], ['reject-candidate', 'Reddet']] as const) { const button = document.createElement('button'); button.type = 'button'; button.dataset.action = action; button.dataset.candidateId = candidate.id; button.textContent = text; row.append(button); } section.append(row); }
+      this.inspector.append(section);
+    }
+  }
+
+  private applyFloorBackground(): void {
+    const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined;
+    this.planSize = background?.planSize ?? this.documentPlanSize();
+    this.view = { x: 0, y: 0, width: this.planSize.width, height: this.planSize.height };
+  }
+
+  private documentPlanSize(): PlanSize {
+    const points = this.state.visibleSpaces.flatMap((space) => space.polygon);
+    return { width: Math.max(this.options.planExtent, ...points.map(([x]) => x)), height: Math.max(this.options.planExtent, ...points.map(([, y]) => y)) };
+  }
+
+  private async backgroundFromFile(file: File): Promise<BackgroundRecord> {
+    if (!['image/png', 'image/jpeg', 'image/svg+xml'].includes(file.type)) throw new Error('Background must be a PNG, JPEG, or SVG image.');
+    const url = URL.createObjectURL(file);
+    try {
+      const loaded = await this.loadImage(url);
+      const planSize = naturalSizeToPlanSize(loaded.width, loaded.height, this.options.planExtent);
+      let imageData: ImageData | undefined;
+      if (file.type !== 'image/svg+xml') { const canvas = document.createElement('canvas'); canvas.width = loaded.width; canvas.height = loaded.height; const context = canvas.getContext('2d'); context?.drawImage(loaded.image, 0, 0); imageData = context?.getImageData(0, 0, canvas.width, canvas.height); }
+      return { url, name: file.name, mimeType: file.type, width: loaded.width, height: loaded.height, objectUrl: true, planSize, imageData, analysis: imageData ? analyzePlanImage(imageData) : undefined };
+    } catch (error) { URL.revokeObjectURL(url); throw error; }
+  }
+
+  private backgroundFromDescriptor(source: EditorBackground): BackgroundRecord {
+    return { ...source, objectUrl: false, planSize: naturalSizeToPlanSize(source.width, source.height, this.options.planExtent) };
+  }
+
+  private loadImage(url: string): Promise<{ width: number; height: number; image: HTMLImageElement }> {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight, image });
+      image.onerror = () => reject(new Error('Could not read background image dimensions.'));
+      image.src = url;
+    });
+  }
+
+  private setButtonState(action: string, disabled: boolean): void { const button = this.root.querySelector<HTMLButtonElement>(`button[data-action="${action}"]`); if (button) button.disabled = disabled; }
+  private maskDataUrl(mask:Uint8Array,width:number,height:number,color:readonly[number,number,number,number]):string{const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const context=canvas.getContext('2d');if(!context)return'';const image=context.createImageData(width,height);for(let index=0;index<mask.length;index+=1)if(mask[index])image.data.set(color,index*4);context.putImageData(image,0,0);return canvas.toDataURL();}
+  private regionMaskFingerprint(mask:Uint8Array|undefined):string{if(!mask)return'none';let hash=2166136261,count=0;for(let index=0;index<mask.length;index++)if(mask[index]){hash^=index;hash=Math.imul(hash,16777619);count++;}return`${count}:${(hash>>>0).toString(16)}`;}
+  private candidateIoU(a:DetectionCandidate,b:DetectionCandidate):number{const x=Math.max(a.boundingBox.x,b.boundingBox.x),y=Math.max(a.boundingBox.y,b.boundingBox.y),right=Math.min(a.boundingBox.x+a.boundingBox.width,b.boundingBox.x+b.boundingBox.width),bottom=Math.min(a.boundingBox.y+a.boundingBox.height,b.boundingBox.y+b.boundingBox.height),intersection=Math.max(0,right-x)*Math.max(0,bottom-y),union=a.boundingBox.width*a.boundingBox.height+b.boundingBox.width*b.boundingBox.height-intersection;return union?intersection/union:0;}
+  private expandedCollisionLine():{start:Point2D;end:Point2D}|null{const candidate=this.candidates[0],current=this.lastSeedCoordinates?.plan,previous=this.seedHistory.at(-1)?.plan;if(!candidate||!current||!previous)return null;const xs=candidate.polygon.map(([x])=>x),ys=candidate.polygon.map(([,y])=>y),dx=Math.abs(current[0]-previous[0]),dy=Math.abs(current[1]-previous[1]);if(dy>=dx){const y=(current[1]+previous[1])/2;return{start:[Math.min(...xs),y],end:[Math.max(...xs),y]};}const x=(current[0]+previous[0])/2;return{start:[x,Math.min(...ys)],end:[x,Math.max(...ys)]};}
+  private emitDrawing(): void { this.emit({ type: 'drawing-changed', points: structuredClone(this.state.drawing) }); }
+  private emitDocumentChange(): void { const document = this.exportDocument(); this.emit({ type: 'history-changed', canUndo: this.state.canUndo, canRedo: this.state.canRedo }); this.emit({ type: 'document-changed', document }); }
+  private emit(event: WayfinderEditorEvent): void { this.listeners.forEach((listener) => listener(event)); }
+  private assertActive(): void { if (this.destroyed) throw new Error('This WayfinderEditor has been destroyed.'); }
+}

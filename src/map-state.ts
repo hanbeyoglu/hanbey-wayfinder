@@ -21,7 +21,7 @@ export class MapState {
   }
   setFilter(filter: MapFilter): void { this.assertLoaded(); this.filter = { categoryIds: filter.categoryIds ? [...filter.categoryIds] : undefined }; }
   clearFilter(): void { this.assertLoaded(); this.filter = null; }
-  findByStoreId(storeId: string): MapSpace | undefined { return this.document?.spaces.find((space) => space.storeId === storeId); }
+  findByStoreId(storeId: string): MapSpace | undefined { return this.document?.spaces.find((space) => (space.externalStoreId ?? space.storeId) === storeId); }
   findBySpaceId(spaceId: string): MapSpace | undefined { return this.document?.spaces.find((space) => space.id === spaceId); }
   matchesFilter(space: MapSpace): boolean { return !this.filter?.categoryIds?.length || this.filter.categoryIds.includes(space.categoryId); }
   get selectedSpace(): MapSpace | null { return this.selectedSpaceId ? this.findBySpaceId(this.selectedSpaceId) ?? null : null; }

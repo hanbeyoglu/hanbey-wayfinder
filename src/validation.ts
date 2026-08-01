@@ -27,7 +27,10 @@ export function validateMapDocument(document: MapDocument): void {
   const buildingIds = new Set(document.buildings.map(({ id }) => id));
   const floorIds = new Set(document.floors.map(({ id }) => id));
   const categoryIds = new Set(document.categories.map(({ id }) => id));
-  for (const floor of document.floors) if (!buildingIds.has(floor.buildingId)) throw new MapValidationError(`Floor "${floor.id}" references an unknown building.`);
+  for (const floor of document.floors) {
+    if (!buildingIds.has(floor.buildingId)) throw new MapValidationError(`Floor "${floor.id}" references an unknown building.`);
+    if (floor.unitsPerMeter !== undefined && (!Number.isFinite(floor.unitsPerMeter) || floor.unitsPerMeter <= 0)) throw new MapValidationError(`Floor "${floor.id}" unitsPerMeter must be positive.`);
+  }
   for (const space of document.spaces) {
     if (!floorIds.has(space.floorId)) throw new MapValidationError(`Space "${space.id}" references an unknown floor.`);
     if (!categoryIds.has(space.categoryId)) throw new MapValidationError(`Space "${space.id}" references an unknown category.`);

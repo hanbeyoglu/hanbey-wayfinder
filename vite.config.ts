@@ -2,7 +2,12 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   build: {
-    lib: { entry: 'src/index.ts', name: 'HanbeyWayfinder', fileName: 'wayfinder' },
+    lib: {
+      entry: { wayfinder: 'src/index.ts', editor: 'src/editor/index.ts' },
+      name: 'HanbeyWayfinder',
+      fileName: (_format, entryName) => `${entryName}.js`
+    },
+    cssCodeSplit: true,
     rollupOptions: { external: ['three', /^three\//] },
     sourcemap: true
   },
