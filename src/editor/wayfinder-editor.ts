@@ -2,9 +2,11 @@ import type { MapDocument, Point2D } from '../types';
 import { screenPointToPlan, naturalSizeToPlanSize, type PlanSize } from './coordinates';
 import { ColorRegionDetector, detectRegions as findRegions, sampleImageColor } from './detect-regions';
 import { EditorState } from './editor-state';
+import { extractSvgTexts } from './extract-svg-text';
 import { LineBoundaryDetector } from './line-boundary-detector';
 import { analyzePlanImage } from './plan-analysis';
-import type { BackgroundChangeOptions, DetectionCandidate, DetectionRequest, DetectionResult, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, RegionDetectionOptions, SeparationLine, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
+import { TextLayerState } from './text-layer';
+import type { AcceptSemanticSuggestionOptions, BackgroundChangeOptions, DetectedText, DetectionCandidate, DetectionRequest, DetectionResult, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, RecognizedTextInput, RegionDetectionOptions, SemanticSuggestion, SeparationLine, TextDictionaryEntry, TextRecognitionProvider, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -57,6 +59,11 @@ export class WayfinderEditor {
   private separationUndo: SeparationLine[][]=[];
   private separationRedo: SeparationLine[][]=[];
   private suggestedLine:{start:Point2D;end:Point2D}|null=null;
+  private readonly textLayer = new TextLayerState();
+  private textDrag: { textId: string; last: Point2D; originCenter: Point2D; originBox: DetectedText['boundingBox'] } | null = null;
+  private acceptSuggestionUndo: Array<{ previous: SemanticSuggestion; touchedDocument: boolean }> = [];
+  private lastSvgUnsupported: string[] = [];
+  private historyLane: Array<'text' | 'separation' | 'document' | 'accept'> = [];
 
   constructor(private readonly container: HTMLElement, options: WayfinderEditorOptions = {}) {
     this.options = { planExtent: options.planExtent ?? 100 };
@@ -64,7 +71,7 @@ export class WayfinderEditor {
     this.root.tabIndex = 0;
     this.root.innerHTML = `
       <div class="wayfinder-editor__toolbar" role="toolbar" aria-label="Harita düzenleme araçları">
-        <button type="button" data-tool="select">Seç</button><button type="button" data-tool="polygon">Poligon</button><button type="button" data-tool="rectangle">Dikdörtgen</button><button type="button" data-tool="ellipse">Elips</button><button type="button" data-tool="separation-line">Ayırma çizgisi</button><button type="button" data-tool="pan">Taşı</button>
+        <button type="button" data-tool="select">Seç</button><button type="button" data-tool="polygon">Poligon</button><button type="button" data-tool="rectangle">Dikdörtgen</button><button type="button" data-tool="ellipse">Elips</button><button type="button" data-tool="separation-line">Ayırma çizgisi</button><button type="button" data-tool="text-label">Metin etiketi</button><button type="button" data-tool="pan">Taşı</button>
         <button type="button" data-action="finish" aria-label="Poligonu tamamla">Tamamla</button>
         <button type="button" data-action="cancel" aria-label="Çizimi iptal et">İptal</button>
         <span class="wayfinder-editor__toolbar-spacer"></span>
@@ -99,6 +106,10 @@ export class WayfinderEditor {
     for (const background of this.backgrounds.values()) if (background.objectUrl) URL.revokeObjectURL(background.url);
     this.backgrounds.clear();
     this.state.load(document);
+    this.textLayer.clear();
+    this.acceptSuggestionUndo = [];
+    this.historyLane = [];
+    this.lastSvgUnsupported = [];
     this.drawingActive = false;
     this.applyFloorBackground();
     this.render();
@@ -167,7 +178,7 @@ export class WayfinderEditor {
   async scanEntirePlan(request: Omit<DetectionRequest,'samplePoint'> = this.lastDetectionRequest!): Promise<DetectionResult>{if(!request)throw new Error('Önce çizgi algılama ayarlarını başlatın.');this.lastDetectionRequest=request;this.lineSampling=null;this.detectionLoading=true;this.svg.classList.remove('is-sampling');this.render();return this.detectLineRegions(request);}
   repeatSampleSelection(): void { if (!this.lastDetectionRequest) throw new Error('Önce mağaza algılamasını başlatın.'); this.detectionSampling = this.lastDetectionRequest; this.candidates = []; this.rejectedCandidateIds.clear(); this.detectionMarker = null; this.selectedSample = null; this.lastDetectionResult = null; this.detectionLoading = false; this.svg.classList.add('is-sampling'); this.render(); }
 
-  acceptCandidate(candidateId: string, properties: Pick<EditorSpaceUpdate, 'type' | 'categoryId'> = {}): void {
+  acceptCandidate(candidateId: string, properties: Pick<EditorSpaceUpdate, 'type' | 'categoryId' | 'label'> = {}): void {
     const candidate = this.candidates.find(({ id }) => id === candidateId); if (!candidate) throw new Error(`Unknown candidateId "${candidateId}".`);
     const space = this.state.addSpace(candidate.polygon, properties); this.candidates = this.candidates.filter(({ id }) => id !== candidateId);
     this.render(); this.emit({ type: 'space-created', space }); this.emitDocumentChange();
@@ -228,6 +239,10 @@ export class WayfinderEditor {
 
   deleteSpace(spaceId = this.state.selectedSpaceId): void {
     this.assertActive();
+    if (this.textLayer.selectedTextId) {
+      this.removeDetectedText(this.textLayer.selectedTextId);
+      return;
+    }
     if(this.selectedSeparationId){this.separationUndo.push(structuredClone(this.separationLines));this.separationRedo=[];this.separationLines=this.separationLines.filter(({id})=>id!==this.selectedSeparationId);this.selectedSeparationId=null;this.render();void this.rerunSelectedSeed();return;}
     if (!spaceId) return;
     this.state.deleteSpace(spaceId);
@@ -237,10 +252,170 @@ export class WayfinderEditor {
     this.emitDocumentChange();
   }
 
-  undo(): void { this.assertActive();const separation=this.separationUndo.pop();if(separation){this.separationRedo.push(structuredClone(this.separationLines));this.separationLines=separation;this.render();return;} if (this.state.undo()) { this.render(); this.emitDocumentChange(); } }
-  redo(): void { this.assertActive();const separation=this.separationRedo.pop();if(separation){this.separationUndo.push(structuredClone(this.separationLines));this.separationLines=separation;this.render();return;} if (this.state.redo()) { this.render(); this.emitDocumentChange(); } }
+  undo(): void {
+    this.assertActive();
+    const lane = this.historyLane.pop();
+    if (lane === 'text' || (!lane && this.textLayer.canUndo)) {
+      if (this.textLayer.undo()) { this.render(); this.emitTexts(); }
+      return;
+    }
+    if (lane === 'separation' || (!lane && this.separationUndo.length)) {
+      const separation = this.separationUndo.pop();
+      if (separation) { this.separationRedo.push(structuredClone(this.separationLines)); this.separationLines = separation; this.render(); }
+      return;
+    }
+    if (lane === 'accept') {
+      const accept = this.acceptSuggestionUndo.pop();
+      if (accept?.touchedDocument) {
+        this.state.undo();
+        this.textLayer.restoreSuggestion(accept.previous);
+        this.render();
+        this.emitDocumentChange();
+        this.emitTexts();
+        return;
+      }
+      if (accept) {
+        this.textLayer.restoreSuggestion(accept.previous);
+        this.render();
+        this.emitTexts();
+      }
+      return;
+    }
+    if (lane === 'document' || this.state.canUndo) {
+      if (this.state.undo()) { this.render(); this.emitDocumentChange(); }
+    }
+  }
+  redo(): void {
+    this.assertActive();
+    if (this.textLayer.canRedo) { this.textLayer.redo(); this.historyLane.push('text'); this.render(); this.emitTexts(); return; }
+    const separation = this.separationRedo.pop();
+    if (separation) { this.separationUndo.push(structuredClone(this.separationLines)); this.separationLines = separation; this.historyLane.push('separation'); this.render(); return; }
+    if (this.state.redo()) { this.historyLane.push('document'); this.render(); this.emitDocumentChange(); }
+  }
   exportDocument(): MapDocument { this.assertActive(); return this.state.exportDocument(); }
-  exportSessionMetadata():EditorSessionMetadata{return{separationLines:structuredClone(this.separationLines)};}
+  exportSessionMetadata(): EditorSessionMetadata {
+    return {
+      separationLines: structuredClone(this.separationLines),
+      detectedTexts: structuredClone(this.textLayer.texts),
+      semanticSuggestions: structuredClone(this.textLayer.suggestions),
+      semanticWarnings: structuredClone(this.textLayer.warnings)
+    };
+  }
+
+  setTextRecognitionProvider(provider: TextRecognitionProvider | null): void {
+    this.assertActive();
+    this.textLayer.setProvider(provider);
+  }
+
+  setTextDictionary(entries: readonly TextDictionaryEntry[], replace = false): void {
+    this.assertActive();
+    this.textLayer.setDictionary(entries, replace);
+  }
+
+  async recognizeText(): Promise<readonly DetectedText[]> {
+    this.assertActive();
+    if (!this.textLayer.provider) return [];
+    const floorId = this.state.floorId;
+    if (!floorId) throw new Error('Load a map document first.');
+    const background = this.backgrounds.get(floorId);
+    if (!background) throw new Error('Metin tanıma için bir plan yükleyin.');
+    const texts = await this.textLayer.recognize({
+      imageData: background.imageData,
+      imageUrl: background.url,
+      planSize: background.planSize,
+      imageSize: { width: background.width, height: background.height },
+      floorId
+    });
+    this.historyLane.push('text');
+    this.matchTexts();
+    this.render();
+    this.emitTexts();
+    return texts;
+  }
+
+  setDetectedTexts(inputs: readonly RecognizedTextInput[], source: DetectedText['source'] = 'ocr'): readonly DetectedText[] {
+    this.assertActive();
+    if (!this.state.floorId) throw new Error('Load a map document first.');
+    const texts = this.textLayer.setDetectedTexts(inputs, this.state.floorId, source);
+    this.historyLane.push('text');
+    this.matchTexts();
+    this.render();
+    this.emitTexts();
+    return texts;
+  }
+
+  addManualText(point: Point2D, text: string): DetectedText {
+    this.assertActive();
+    if (!this.state.floorId) throw new Error('Load a map document first.');
+    const detected = this.textLayer.addManualText(point, text, this.state.floorId);
+    this.historyLane.push('text');
+    this.matchTexts();
+    this.render();
+    this.emitTexts();
+    return detected;
+  }
+
+  updateDetectedText(textId: string, update: Partial<Pick<DetectedText, 'text' | 'centerPoint' | 'boundingBox' | 'confidence'>>): DetectedText {
+    this.assertActive();
+    const updated = this.textLayer.updateDetectedText(textId, update);
+    this.historyLane.push('text');
+    this.matchTexts();
+    this.render();
+    this.emitTexts();
+    return updated;
+  }
+
+  removeDetectedText(textId: string): void {
+    this.assertActive();
+    this.textLayer.removeDetectedText(textId);
+    this.historyLane.push('text');
+    this.render();
+    this.emitTexts();
+  }
+
+  matchTexts(): { suggestions: readonly SemanticSuggestion[]; warnings: EditorSessionMetadata['semanticWarnings'] } {
+    this.assertActive();
+    const result = this.textLayer.matchTexts(this.candidates.filter(({ id }) => !this.rejectedCandidateIds.has(id)), this.state.visibleSpaces, this.state.floorId);
+    this.emit({ type: 'semantic-suggestions-changed', suggestions: result.suggestions });
+    return result;
+  }
+
+  acceptSemanticSuggestion(suggestionId: string, options: AcceptSemanticSuggestionOptions = {}): void {
+    this.assertActive();
+    const { spaceUpdate, previous } = this.textLayer.acceptSuggestion(suggestionId, options, false);
+    let touchedDocument = false;
+    if (spaceUpdate.spaceId) {
+      const update: EditorSpaceUpdate = {};
+      if (spaceUpdate.type) update.type = spaceUpdate.type;
+      if (spaceUpdate.label) update.label = spaceUpdate.label;
+      if (Object.keys(update).length) {
+        this.updateSpace(spaceUpdate.spaceId, update);
+        touchedDocument = true;
+      }
+    } else if (spaceUpdate.candidateId) {
+      const properties: Pick<EditorSpaceUpdate, 'type' | 'label'> = {};
+      if (spaceUpdate.type) properties.type = spaceUpdate.type;
+      if (spaceUpdate.label) properties.label = spaceUpdate.label;
+      this.acceptCandidate(spaceUpdate.candidateId, properties);
+      touchedDocument = true;
+    }
+    this.acceptSuggestionUndo.push({ previous, touchedDocument });
+    this.historyLane.push('accept');
+    if (!touchedDocument) this.render();
+    this.emitTexts();
+  }
+
+  rejectSemanticSuggestion(suggestionId: string): void {
+    this.assertActive();
+    this.textLayer.rejectSuggestion(suggestionId);
+    this.historyLane.push('text');
+    this.render();
+    this.emitTexts();
+  }
+
+  get detectedTexts(): readonly DetectedText[] { return structuredClone(this.textLayer.texts); }
+  get semanticSuggestions(): readonly SemanticSuggestion[] { return structuredClone(this.textLayer.suggestions); }
+  get svgTextUnsupported(): readonly string[] { return [...this.lastSvgUnsupported]; }
 
   onEvent(listener: WayfinderEditorEventListener): () => void {
     this.assertActive();
@@ -267,9 +442,11 @@ export class WayfinderEditor {
   private readonly onClick = (event: MouseEvent): void => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    const textElement = target.closest<SVGElement>('[data-text-id]');
+    if (textElement?.dataset.textId && this.tool === 'select') { this.textLayer.selectedTextId = textElement.dataset.textId; this.selectedSeparationId = null; this.render(); return; }
     const separationElement=target.closest<SVGElement>('[data-separation-id]');if(separationElement?.dataset.separationId){this.selectedSeparationId=separationElement.dataset.separationId;this.render();return;}
     const spaceElement = target.closest<SVGElement>('[data-space-id]');
-    if (spaceElement?.dataset.spaceId) { this.selectSpace(spaceElement.dataset.spaceId); return; }
+    if (spaceElement?.dataset.spaceId) { this.textLayer.selectedTextId = null; this.selectSpace(spaceElement.dataset.spaceId); return; }
     const candidateElement = target.closest<SVGElement>('[data-candidate-id]'); if (candidateElement?.dataset.candidateId) { this.selectedCandidateId = candidateElement.dataset.candidateId; this.render(); return; }
     const action = target.closest<HTMLButtonElement>('button[data-action]')?.dataset.action;
     const tool = target.closest<HTMLButtonElement>('button[data-tool]')?.dataset.tool as EditorTool | undefined; if (tool) { this.setTool(tool); return; }
@@ -289,10 +466,25 @@ export class WayfinderEditor {
     if (action === 'accept-all') this.acceptAllCandidates();
     if (action === 'accept-candidate' && target.closest<HTMLButtonElement>('button')?.dataset.candidateId) this.acceptCandidate(target.closest<HTMLButtonElement>('button')!.dataset.candidateId!, { type: this.root.querySelector<HTMLInputElement>('[data-candidate-property="type"]')?.value, categoryId: this.root.querySelector<HTMLSelectElement>('[data-candidate-property="categoryId"]')?.value });
     if (action === 'reject-candidate' && target.closest<HTMLButtonElement>('button')?.dataset.candidateId) this.rejectCandidate(target.closest<HTMLButtonElement>('button')!.dataset.candidateId!);
+    if (action === 'match-texts') { this.matchTexts(); this.render(); }
+    if (action === 'recognize-text') void this.recognizeText().catch((error: unknown) => { this.detectionError = error instanceof Error ? error.message : 'Metin tanıma başarısız'; this.render(); });
+    if (action === 'accept-suggestion' && target.closest<HTMLButtonElement>('button')?.dataset.suggestionId) {
+      const id = target.closest<HTMLButtonElement>('button')!.dataset.suggestionId!;
+      const type = this.root.querySelector<HTMLInputElement>(`[data-suggestion-type="${id}"]`)?.value;
+      const label = this.root.querySelector<HTMLInputElement>(`[data-suggestion-label="${id}"]`)?.value;
+      const spaceId = this.root.querySelector<HTMLSelectElement>(`[data-suggestion-space="${id}"]`)?.value || undefined;
+      this.acceptSemanticSuggestion(id, {
+        type: type === '' ? null : type,
+        label: label === '' ? null : label,
+        spaceId: spaceId === '__none__' ? undefined : spaceId
+      });
+    }
+    if (action === 'reject-suggestion' && target.closest<HTMLButtonElement>('button')?.dataset.suggestionId) this.rejectSemanticSuggestion(target.closest<HTMLButtonElement>('button')!.dataset.suggestionId!);
+    if (action === 'apply-multi-label-warning') { this.setTool('separation-line'); this.detectionError = 'Bu geometri birden fazla bağımsız alan içeriyor olabilir. Ayırma çizgisi çizin.'; this.render(); }
   };
 
   setTool(tool: EditorTool): void { this.tool = tool; this.shapeDraft = null; if (tool === 'polygon') { this.startPolygon(); return; } if (this.drawingActive) { this.state.cancelDrawing(); this.drawingActive = false; } this.render(); }
-  private addSeparationLine(start:Point2D,end:Point2D,source:SeparationLine['source']='manual'):void{if(Math.hypot(end[0]-start[0],end[1]-start[1])<.1){this.detectionError='Ayırma çizgisi çok kısa; iki farklı nokta seçin.';this.render();return;}this.separationUndo.push(structuredClone(this.separationLines));this.separationRedo=[];this.separationLines.push({id:`separation-${Date.now()}-${this.separationLines.length+1}`,floorId:this.state.floorId!,start,end,source});this.render();}
+  private addSeparationLine(start:Point2D,end:Point2D,source:SeparationLine['source']='manual'):void{if(Math.hypot(end[0]-start[0],end[1]-start[1])<.1){this.detectionError='Ayırma çizgisi çok kısa; iki farklı nokta seçin.';this.render();return;}this.separationUndo.push(structuredClone(this.separationLines));this.separationRedo=[];this.separationLines.push({id:`separation-${Date.now()}-${this.separationLines.length+1}`,floorId:this.state.floorId!,start,end,source});this.historyLane.push('separation');this.render();}
   private async rerunSelectedSeed():Promise<void>{if(!this.lastDetectionRequest||!this.lastSeedCoordinates)return;const previousCandidates=structuredClone(this.candidates),previousResult=this.lastDetectionResult;this.detectionLoading=true;this.render();const result=await this.detectLineRegions({...this.lastDetectionRequest,samplePoint:this.lastSeedCoordinates.pixel});if(!result.candidates.length){const previousLines=this.separationUndo.pop();if(previousLines)this.separationLines=previousLines;this.candidates=previousCandidates;this.lastDetectionResult=previousResult;this.detectionError='Bölme geçerli kapalı bölgeler üretmedi; önceki aday korundu.';this.render();}}
 
   private readonly onChange = (event: Event): void => {
@@ -300,6 +492,10 @@ export class WayfinderEditor {
     if(input instanceof HTMLInputElement&&input.dataset.debugLayer){input.checked?this.debugLayersVisible.add(input.dataset.debugLayer):this.debugLayersVisible.delete(input.dataset.debugLayer);this.render();return;}
     if(input instanceof HTMLSelectElement&&input.dataset.debugRadius){this.debugRadius=Number(input.value);this.render();return;}
     if (input instanceof HTMLInputElement && input.dataset.confidenceFilter) { const selected = [...this.root.querySelectorAll<HTMLInputElement>('[data-confidence-filter]:checked')].map(({ dataset }) => dataset.confidenceFilter as DetectionCandidate['confidence']); this.setCandidateConfidenceFilter(selected); return; }
+    if (input instanceof HTMLInputElement && input.dataset.textField === 'text' && this.textLayer.selectedTextId) {
+      this.updateDetectedText(this.textLayer.selectedTextId, { text: input.value });
+      return;
+    }
     if (!(input instanceof HTMLInputElement) || !input.dataset.field || !this.state.selectedSpaceId) return;
     const value = input.dataset.field === 'height' ? Number(input.value) : input.value;
     this.updateSpace(this.state.selectedSpaceId, { [input.dataset.field]: value } as EditorSpaceUpdate);
@@ -323,6 +519,16 @@ export class WayfinderEditor {
 
   private readonly onSurfacePointerDown = (event: PointerEvent): void => {
     const target = event.target instanceof Element ? event.target : null;
+    if (target?.hasAttribute('data-text-id') && (this.tool === 'select' || this.tool === 'text-label') && event.button === 0) {
+      const textId = target.getAttribute('data-text-id')!;
+      const text = this.textLayer.texts.find(({ id }) => id === textId);
+      if (!text) return;
+      this.textLayer.selectedTextId = textId;
+      this.textDrag = { textId, last: this.eventPlanPoint(event), originCenter: [...text.centerPoint] as Point2D, originBox: { ...text.boundingBox } };
+      this.svg.setPointerCapture?.(event.pointerId);
+      this.render();
+      return;
+    }
     if(target?.hasAttribute('data-separation-id')){const id=target.getAttribute('data-separation-id')!;this.selectedSeparationId=id;this.separationDrag={id,last:this.eventPlanPoint(event),before:structuredClone(this.separationLines)};this.svg.setPointerCapture?.(event.pointerId);return;}
     if (target?.hasAttribute('data-candidate-vertex')) { this.candidateDrag = { candidateId: target.getAttribute('data-candidate-id')!, vertexIndex: Number(target.getAttribute('data-candidate-vertex')) }; this.svg.setPointerCapture?.(event.pointerId); return; }
     if (target?.getAttribute('data-drawing-index') === '0' && this.state.drawing.length >= 3) { this.finishPolygon(); return; }
@@ -331,6 +537,12 @@ export class WayfinderEditor {
     if (this.scaleCalibration && event.button === 0) { this.scaleCalibration.points.push(this.eventPlanPoint(event)); if (this.scaleCalibration.points.length === 2) { const [a, b] = this.scaleCalibration.points; this.setScaleCalibration(a!, b!, this.scaleCalibration.meters); this.scaleCalibration = null; } this.render(); return; }
     if(this.lineSampling&&event.button===0){const background=this.state.floorId?this.backgrounds.get(this.state.floorId):undefined,planPoint=this.eventPlanPoint(event),request=this.lineSampling;this.lineSampling=null;this.detectionMarker=planPoint;this.detectionLoading=true;this.svg.classList.remove('is-sampling');if(background){const pixelPoint:Point2D=[planPoint[0]*background.width/background.planSize.width,planPoint[1]*background.height/background.planSize.height];this.lastSeedCoordinates={plan:planPoint,pixel:pixelPoint};void this.detectLineRegions({...request,samplePoint:pixelPoint}).catch((error:unknown)=>{this.detectionLoading=false;this.detectionError=error instanceof Error?error.message:'Çizgi algılama başarısız';this.render();});}this.render();return;}
     if (this.detectionSampling && event.button === 0) { const background = this.state.floorId ? this.backgrounds.get(this.state.floorId) : undefined, planPoint = this.eventPlanPoint(event), request = this.detectionSampling; this.detectionSampling = null; this.detectionMarker = planPoint; this.detectionLoading = true; this.svg.classList.remove('is-sampling'); if (background) { const samplePoint: Point2D = [planPoint[0] * background.width / background.planSize.width, planPoint[1] * background.height / background.planSize.height]; if (background.imageData) this.selectedSample = { ...sampleImageColor(background.imageData, samplePoint, request.sampleRadius ?? 3), point: samplePoint }; void this.detectColorRegions({ ...request, samplePoint }).catch((error:unknown)=>{this.detectionLoading=false;this.detectionError=error instanceof Error?error.message:'Algılama başarısız';this.render();}); } this.render(); return; }
+    if (this.tool === 'text-label' && event.button === 0) {
+      const point = this.eventPlanPoint(event);
+      const value = window.prompt('Plan üzerinde görünen metni yazın:');
+      if (value?.trim()) this.addManualText(point, value);
+      return;
+    }
     if ((this.tool === 'rectangle' || this.tool === 'ellipse') && event.button === 0) { const point = this.eventPlanPoint(event); this.shapeDraft = { tool: this.tool, start: point, current: point, constrain: event.shiftKey }; this.svg.setPointerCapture?.(event.pointerId); this.render(); return; }
     if(this.tool==='separation-line'&&event.button===0){const point=this.eventPlanPoint(event);this.separationDraft={start:point,current:point,constrain:event.shiftKey};this.svg.setPointerCapture?.(event.pointerId);this.render();return;}
     if (!this.drawingActive || this.tool !== 'polygon' || event.button !== 0 || target?.closest('[data-space-id]')) return;
@@ -342,6 +554,19 @@ export class WayfinderEditor {
   };
 
   private readonly onPointerMove = (event: PointerEvent): void => {
+    if (this.textDrag) {
+      const point = this.eventPlanPoint(event);
+      const dx = point[0] - this.textDrag.last[0];
+      const dy = point[1] - this.textDrag.last[1];
+      const text = this.textLayer.texts.find(({ id }) => id === this.textDrag!.textId);
+      if (text) {
+        text.centerPoint = [text.centerPoint[0] + dx, text.centerPoint[1] + dy];
+        text.boundingBox = { ...text.boundingBox, x: text.boundingBox.x + dx, y: text.boundingBox.y + dy };
+        this.textDrag.last = point;
+        this.render();
+      }
+      return;
+    }
     if(this.separationDrag){const point=this.eventPlanPoint(event),dx=point[0]-this.separationDrag.last[0],dy=point[1]-this.separationDrag.last[1],line=this.separationLines.find(({id})=>id===this.separationDrag!.id);if(line){line.start=[line.start[0]+dx,line.start[1]+dy];line.end=[line.end[0]+dx,line.end[1]+dy];this.separationDrag.last=point;this.render();}return;}
     if (this.pan) { const rect = this.svg.getBoundingClientRect(); this.view.x = this.pan.viewX - (event.clientX - this.pan.x) / rect.width * this.view.width; this.view.y = this.pan.viewY - (event.clientY - this.pan.y) / rect.height * this.view.height; this.renderViewBox(); return; }
     if (this.shapeDraft) { this.shapeDraft.current = this.eventPlanPoint(event); this.shapeDraft.constrain = event.shiftKey; this.render(); return; }
@@ -353,7 +578,25 @@ export class WayfinderEditor {
     this.svg.querySelector<SVGPolygonElement>(`[data-space-id="${space.id}"]`)?.setAttribute('points', polygon.map(([x, y]) => `${x},${y}`).join(' '));
     const handle = this.svg.querySelector<SVGCircleElement>(`[data-space-id="${space.id}"][data-vertex-index="${this.drag.vertexIndex}"]`); handle?.setAttribute('cx', String(point[0])); handle?.setAttribute('cy', String(point[1]));
   };
-  private readonly onPointerUp = (event: PointerEvent): void => { if(this.separationDrag){this.separationUndo.push(this.separationDrag.before);this.separationRedo=[];this.separationDrag=null;void this.rerunSelectedSeed();}if (this.drag) { const updated = this.state.moveVertex(this.drag.spaceId, this.drag.vertexIndex, this.eventPlanPoint(event)); this.drag = null; this.render(); this.emit({ type: 'space-updated', space: updated }); this.emitDocumentChange(); } this.candidateDrag = null; if (this.shapeDraft) { const polygon = this.shapePolygon(this.shapeDraft); this.shapeDraft = null; if (Math.abs(polygon[1]![0] - polygon[0]![0]) > .01) { const space = this.state.addSpace(polygon); this.emit({ type: 'space-created', space }); this.emitDocumentChange(); } this.render(); }if(this.separationDraft){const {start,current}=this.separationDraft;this.separationDraft=null;this.addSeparationLine(start,current);void this.rerunSelectedSeed();} this.pan = null; this.svg.releasePointerCapture?.(event.pointerId); };
+  private readonly onPointerUp = (event: PointerEvent): void => {
+    if (this.textDrag) {
+      const drag = this.textDrag;
+      const text = this.textLayer.texts.find(({ id }) => id === drag.textId);
+      this.textDrag = null;
+      if (text) {
+        const finalCenter = text.centerPoint;
+        const finalBox = { ...text.boundingBox };
+        text.centerPoint = [drag.originCenter[0], drag.originCenter[1]];
+        text.boundingBox = { ...drag.originBox };
+        if (Math.hypot(finalCenter[0] - drag.originCenter[0], finalCenter[1] - drag.originCenter[1]) > 0.01) {
+          this.updateDetectedText(text.id, { centerPoint: finalCenter, boundingBox: finalBox });
+        } else this.render();
+      }
+      this.svg.releasePointerCapture?.(event.pointerId);
+      return;
+    }
+    if(this.separationDrag){this.separationUndo.push(this.separationDrag.before);this.separationRedo=[];this.separationDrag=null;void this.rerunSelectedSeed();}if (this.drag) { const updated = this.state.moveVertex(this.drag.spaceId, this.drag.vertexIndex, this.eventPlanPoint(event)); this.drag = null; this.render(); this.emit({ type: 'space-updated', space: updated }); this.emitDocumentChange(); } this.candidateDrag = null; if (this.shapeDraft) { const polygon = this.shapePolygon(this.shapeDraft); this.shapeDraft = null; if (Math.abs(polygon[1]![0] - polygon[0]![0]) > .01) { const space = this.state.addSpace(polygon); this.emit({ type: 'space-created', space }); this.emitDocumentChange(); } this.render(); }if(this.separationDraft){const {start,current}=this.separationDraft;this.separationDraft=null;this.addSeparationLine(start,current);void this.rerunSelectedSeed();} this.pan = null; this.svg.releasePointerCapture?.(event.pointerId);
+  };
   private readonly onWheel = (event: WheelEvent): void => { event.preventDefault(); const point = this.eventPlanPoint(event); const factor = event.deltaY > 0 ? 1.15 : 0.87; const width = Math.min(this.planSize.width * 4, Math.max(this.planSize.width * .08, this.view.width * factor)); const height = width * this.view.height / this.view.width; const rx = (point[0] - this.view.x) / this.view.width, ry = (point[1] - this.view.y) / this.view.height; this.view = { x: point[0] - rx * width, y: point[1] - ry * height, width, height }; this.renderViewBox(); };
   private eventPlanPoint(event: Pick<PointerEvent, 'clientX' | 'clientY'>): [number, number] { const rect = this.svg.getBoundingClientRect(); const local = screenPointToPlan(event.clientX, event.clientY, rect, { width: this.view.width, height: this.view.height }); return [local[0] + this.view.x, local[1] + this.view.y]; }
 
@@ -404,13 +647,32 @@ export class WayfinderEditor {
         nodes.push(point);
       });
     }
+    for (const text of this.textLayer.texts.filter(({ floorId }) => floorId === this.state.floorId)) {
+      const group = document.createElementNS(SVG_NS, 'g');
+      group.setAttribute('class', `wayfinder-editor__text source-${text.source}${text.id === this.textLayer.selectedTextId ? ' is-selected' : ''}`);
+      group.dataset.textId = text.id;
+      const marker = document.createElementNS(SVG_NS, 'circle');
+      marker.setAttribute('cx', String(text.centerPoint[0]));
+      marker.setAttribute('cy', String(text.centerPoint[1]));
+      marker.setAttribute('r', '0.7');
+      marker.setAttribute('class', 'wayfinder-editor__text-marker');
+      marker.dataset.textId = text.id;
+      const label = document.createElementNS(SVG_NS, 'text');
+      label.setAttribute('x', String(text.centerPoint[0] + 1));
+      label.setAttribute('y', String(text.centerPoint[1] - 0.4));
+      label.setAttribute('class', 'wayfinder-editor__text-label');
+      label.dataset.textId = text.id;
+      label.textContent = text.text.length > 24 ? `${text.text.slice(0, 23)}…` : text.text;
+      group.append(marker, label);
+      nodes.push(group);
+    }
     this.svg.replaceChildren(...nodes);
     this.renderInspector();
     this.setButtonState('finish', !this.drawingActive || this.state.drawing.length < 3);
     this.setButtonState('cancel', !this.drawingActive);
-    this.setButtonState('undo', !this.state.canUndo);
-    this.setButtonState('redo', !this.state.canRedo);
-    this.setButtonState('delete', !this.state.selectedSpaceId && !this.selectedSeparationId);
+    this.setButtonState('undo', !this.state.canUndo && !this.separationUndo.length && !this.textLayer.canUndo);
+    this.setButtonState('redo', !this.state.canRedo && !this.separationRedo.length && !this.textLayer.canRedo);
+    this.setButtonState('delete', !this.state.selectedSpaceId && !this.selectedSeparationId && !this.textLayer.selectedTextId);
     const guide = this.root.querySelector<HTMLElement>('.wayfinder-editor__guide')!;
     guide.textContent = this.drawingActive ? `Mağazanın köşelerine sırayla tıklayın · ${this.state.drawing.length} nokta · İlk noktaya tıklayarak veya Tamamla ile bitirin.` : `Tekerlekle yakınlaştırın, Alt+sürükle ile planı taşıyın. ${this.state.floorId && this.state.document?.floors.find(({ id }) => id === this.state.floorId)?.unitsPerMeter ? 'Ölçek metre olarak tanımlı.' : 'Ölçek tanımlı değil; koordinatlar plan birimidir.'}`;
     if (this.scaleCalibration) guide.textContent = `Gerçek mesafesi ${this.scaleCalibration.meters} m olan iki noktayı seçin · ${this.scaleCalibration.points.length}/2 nokta.`;
@@ -420,6 +682,7 @@ export class WayfinderEditor {
     if (this.detectionError) guide.textContent = this.detectionError;
     if (this.shapeDraft) { const dx = Math.abs(this.shapeDraft.current[0] - this.shapeDraft.start[0]), dy = Math.abs(this.shapeDraft.current[1] - this.shapeDraft.start[1]); guide.textContent = `${this.shapeDraft.tool === 'rectangle' ? 'Dikdörtgen' : 'Elips'} · ${dx.toFixed(1)} × ${dy.toFixed(1)} plan birimi${this.shapeDraft.constrain ? ' · Shift oranı kilitli' : ''}`; }
     if(this.separationDraft)guide.textContent=`Ayırma çizgisi · ${Math.hypot(this.separationDraft.current[0]-this.separationDraft.start[0],this.separationDraft.current[1]-this.separationDraft.start[1]).toFixed(1)} plan birimi${this.separationDraft.constrain?' · Shift açı kilitli':''}`;
+    if (this.tool === 'text-label') guide.textContent = 'Metin etiketi: plan üzerinde görünen yazının konumuna tıklayıp metni girin.';
     this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((button) => button.classList.toggle('is-active', button.dataset.tool === this.tool));
   }
 
@@ -464,6 +727,134 @@ export class WayfinderEditor {
       for (const candidate of visible) { const row = document.createElement('div'); row.textContent = `${candidate.id} · ${candidate.pixelArea} px · ${candidate.confidence === 'high' ? 'yüksek' : candidate.confidence === 'review' ? 'kontrol gerekli' : 'düşük'}`; const reasons = candidate.rejectionReasons.join(' · ') || 'Filtre sorunu yok'; row.title = reasons; if (this.detectionDebug) { const detail = document.createElement('small'); detail.textContent = ` · ${reasons}`; row.append(detail); } for (const [action, text] of [['accept-candidate', 'Onayla'], ['reject-candidate', 'Reddet']] as const) { const button = document.createElement('button'); button.type = 'button'; button.dataset.action = action; button.dataset.candidateId = candidate.id; button.textContent = text; row.append(button); } section.append(row); }
       this.inspector.append(section);
     }
+    this.renderTextInspector();
+  }
+
+  private renderTextInspector(): void {
+    const selectedText = this.textLayer.texts.find(({ id }) => id === this.textLayer.selectedTextId);
+    if (selectedText) {
+      const panel = document.createElement('section');
+      panel.className = 'wayfinder-editor__texts';
+      const heading = document.createElement('h2');
+      heading.textContent = 'Metin etiketi';
+      panel.append(heading);
+      const source = document.createElement('p');
+      source.textContent = `Kaynak: ${selectedText.source === 'vector' ? 'SVG' : selectedText.source === 'ocr' ? 'OCR' : 'manuel'}`;
+      panel.append(source);
+      const label = document.createElement('label');
+      label.textContent = 'Metin';
+      const input = document.createElement('input');
+      input.dataset.textField = 'text';
+      input.value = selectedText.text;
+      label.append(input);
+      panel.append(label);
+      this.inspector.append(panel);
+    }
+
+    const suggestions = this.textLayer.suggestions.filter(({ status }) => status === 'pending' || status === 'ambiguous');
+    const warnings = this.textLayer.warnings;
+    if (!suggestions.length && !warnings.length && !this.textLayer.texts.length) return;
+
+    const section = document.createElement('section');
+    section.className = 'wayfinder-editor__texts';
+    const heading = document.createElement('h2');
+    heading.textContent = `Semantik metin (${suggestions.length})`;
+    section.append(heading);
+
+    const actions = document.createElement('div');
+    const matchButton = document.createElement('button');
+    matchButton.type = 'button';
+    matchButton.dataset.action = 'match-texts';
+    matchButton.textContent = 'Metinleri eşleştir';
+    actions.append(matchButton);
+    if (this.textLayer.provider) {
+      const recognize = document.createElement('button');
+      recognize.type = 'button';
+      recognize.dataset.action = 'recognize-text';
+      recognize.textContent = 'OCR çalıştır';
+      actions.append(recognize);
+    }
+    section.append(actions);
+
+    if (this.lastSvgUnsupported.length) {
+      const note = document.createElement('p');
+      note.className = 'wayfinder-editor__detection-empty';
+      note.textContent = `Desteklenmeyen SVG metin: ${this.lastSvgUnsupported.slice(0, 3).join(' · ')}`;
+      section.append(note);
+    }
+
+    for (const warning of warnings) {
+      const row = document.createElement('div');
+      row.className = 'wayfinder-editor__semantic-warning';
+      row.textContent = warning.message;
+      if (warning.action === 'separation-line') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.action = 'apply-multi-label-warning';
+        button.textContent = 'Ayırma çizgisi';
+        row.append(button);
+      }
+      section.append(row);
+    }
+
+    for (const suggestion of suggestions) {
+      const text = this.textLayer.texts.find(({ id }) => id === suggestion.textId);
+      const row = document.createElement('article');
+      row.className = 'wayfinder-editor__suggestion';
+      const title = document.createElement('strong');
+      title.textContent = text?.text ?? suggestion.textId;
+      row.append(title);
+      const meta = document.createElement('p');
+      meta.textContent = [
+        suggestion.suggestedType ? `Tür: ${suggestion.suggestedType}` : 'Tür önerilmedi',
+        suggestion.suggestedLabel ? `Etiket: ${suggestion.suggestedLabel}` : null,
+        suggestion.spaceId ? `Alan: ${suggestion.spaceId}` : suggestion.candidateId ? `Aday: ${suggestion.candidateId}` : 'Alan yok',
+        `Güven: ${(suggestion.confidence * 100).toFixed(0)}%`,
+        suggestion.status === 'ambiguous' ? 'Belirsiz' : null,
+        suggestion.kind !== 'space' ? suggestion.kind : null,
+        !suggestion.visitorVisible ? 'Ziyaretçi listesi dışı' : null
+      ].filter(Boolean).join(' · ');
+      row.append(meta);
+      const reasons = document.createElement('small');
+      reasons.textContent = suggestion.reasons.join(' ');
+      row.append(reasons);
+
+      const typeLabel = document.createElement('label');
+      typeLabel.textContent = 'Tür';
+      const typeInput = document.createElement('input');
+      typeInput.dataset.suggestionType = suggestion.id;
+      typeInput.value = suggestion.suggestedType ?? '';
+      typeLabel.append(typeInput);
+      row.append(typeLabel);
+
+      const labelField = document.createElement('label');
+      labelField.textContent = 'Etiket';
+      const labelInput = document.createElement('input');
+      labelInput.dataset.suggestionLabel = suggestion.id;
+      labelInput.value = suggestion.suggestedLabel ?? '';
+      labelField.append(labelInput);
+      row.append(labelField);
+
+      const spaceLabel = document.createElement('label');
+      spaceLabel.textContent = 'Alan';
+      const spaceSelect = document.createElement('select');
+      spaceSelect.dataset.suggestionSpace = suggestion.id;
+      spaceSelect.add(new Option('—', '__none__'));
+      for (const space of this.state.visibleSpaces) spaceSelect.add(new Option(`${space.label} (${space.id})`, space.id, false, space.id === suggestion.spaceId));
+      spaceLabel.append(spaceSelect);
+      row.append(spaceLabel);
+
+      for (const [action, textLabel] of [['accept-suggestion', 'Kabul'], ['reject-suggestion', 'Reddet']] as const) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.action = action;
+        button.dataset.suggestionId = suggestion.id;
+        button.textContent = textLabel;
+        row.append(button);
+      }
+      section.append(row);
+    }
+    this.inspector.append(section);
   }
 
   private applyFloorBackground(): void {
@@ -485,6 +876,21 @@ export class WayfinderEditor {
       const planSize = naturalSizeToPlanSize(loaded.width, loaded.height, this.options.planExtent);
       let imageData: ImageData | undefined;
       if (file.type !== 'image/svg+xml') { const canvas = document.createElement('canvas'); canvas.width = loaded.width; canvas.height = loaded.height; const context = canvas.getContext('2d'); context?.drawImage(loaded.image, 0, 0); imageData = context?.getImageData(0, 0, canvas.width, canvas.height); }
+      else if (this.state.floorId) {
+        try {
+          const markup = typeof file.text === 'function' ? await file.text() : await new Response(file).text();
+          const extracted = extractSvgTexts(markup, this.state.floorId, { planWidth: planSize.width, planHeight: planSize.height });
+          this.lastSvgUnsupported = [...extracted.unsupported];
+          if (extracted.texts.length) {
+            this.textLayer.appendDetectedTexts(extracted.texts, true);
+            this.historyLane.push('text');
+            this.matchTexts();
+            this.emitTexts();
+          }
+        } catch {
+          this.lastSvgUnsupported = ['SVG metin içeriği okunamadı'];
+        }
+      }
       return { url, name: file.name, mimeType: file.type, width: loaded.width, height: loaded.height, objectUrl: true, planSize, imageData, analysis: imageData ? analyzePlanImage(imageData) : undefined };
     } catch (error) { URL.revokeObjectURL(url); throw error; }
   }
@@ -508,7 +914,12 @@ export class WayfinderEditor {
   private candidateIoU(a:DetectionCandidate,b:DetectionCandidate):number{const x=Math.max(a.boundingBox.x,b.boundingBox.x),y=Math.max(a.boundingBox.y,b.boundingBox.y),right=Math.min(a.boundingBox.x+a.boundingBox.width,b.boundingBox.x+b.boundingBox.width),bottom=Math.min(a.boundingBox.y+a.boundingBox.height,b.boundingBox.y+b.boundingBox.height),intersection=Math.max(0,right-x)*Math.max(0,bottom-y),union=a.boundingBox.width*a.boundingBox.height+b.boundingBox.width*b.boundingBox.height-intersection;return union?intersection/union:0;}
   private expandedCollisionLine():{start:Point2D;end:Point2D}|null{const candidate=this.candidates[0],current=this.lastSeedCoordinates?.plan,previous=this.seedHistory.at(-1)?.plan;if(!candidate||!current||!previous)return null;const xs=candidate.polygon.map(([x])=>x),ys=candidate.polygon.map(([,y])=>y),dx=Math.abs(current[0]-previous[0]),dy=Math.abs(current[1]-previous[1]);if(dy>=dx){const y=(current[1]+previous[1])/2;return{start:[Math.min(...xs),y],end:[Math.max(...xs),y]};}const x=(current[0]+previous[0])/2;return{start:[x,Math.min(...ys)],end:[x,Math.max(...ys)]};}
   private emitDrawing(): void { this.emit({ type: 'drawing-changed', points: structuredClone(this.state.drawing) }); }
-  private emitDocumentChange(): void { const document = this.exportDocument(); this.emit({ type: 'history-changed', canUndo: this.state.canUndo, canRedo: this.state.canRedo }); this.emit({ type: 'document-changed', document }); }
+  private emitDocumentChange(): void { const document = this.exportDocument(); this.emit({ type: 'history-changed', canUndo: this.state.canUndo || this.textLayer.canUndo, canRedo: this.state.canRedo || this.textLayer.canRedo }); this.emit({ type: 'document-changed', document }); }
+  private emitTexts(): void {
+    this.emit({ type: 'texts-changed', texts: structuredClone(this.textLayer.texts) });
+    this.emit({ type: 'semantic-suggestions-changed', suggestions: structuredClone(this.textLayer.suggestions) });
+    this.emit({ type: 'history-changed', canUndo: this.state.canUndo || this.textLayer.canUndo || this.separationUndo.length > 0, canRedo: this.state.canRedo || this.textLayer.canRedo || this.separationRedo.length > 0 });
+  }
   private emit(event: WayfinderEditorEvent): void { this.listeners.forEach((listener) => listener(event)); }
   private assertActive(): void { if (this.destroyed) throw new Error('This WayfinderEditor has been destroyed.'); }
 }

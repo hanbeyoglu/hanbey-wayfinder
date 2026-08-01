@@ -51,7 +51,33 @@ editor.onEvent((event) => {
 
 PNG, JPEG ve SVG arka planları desteklenir. Planın en uzun doğal kenarı varsayılan olarak `100` plan birimine normalize edilir; SVG ekran boyutu kaydedilen koordinatları değiştirmez.
 
-PNG/JPEG planlar yüklenirken renk çeşitliliği analiz edilir. Renkli dolgulu planlarda `ColorRegionDetector`, siyah-beyaz mimari çizimlerde adaptif duvar maskesi ve kapı kapatma denemeleri kullanan `LineBoundaryDetector` seçilir; kullanıcı yöntemi elle değiştirebilir. Öneriler onaylanana kadar belgeye veya 3D önizlemeye eklenmez. SVG otomatik algılama bu sürümde desteklenmez. Kat ölçeği iki plan noktası ve gerçek metre mesafesiyle `unitsPerMeter` olarak saklanabilir; alan yoksa eski belgeler plan birimleriyle çalışmaya devam eder.
+PNG/JPEG planlar yüklenirken renk çeşitliliği analiz edilir. Renkli dolgulu planlarda `ColorRegionDetector`, siyah-beyaz mimari çizimlerde adaptif duvar maskesi ve kapı kapatma denemeleri kullanan `LineBoundaryDetector` seçilir; kullanıcı yöntemi elle değiştirebilir. Öneriler onaylanana kadar belgeye veya 3D önizlemeye eklenmez. SVG otomatik alan algılama bu sürümde desteklenmez; SVG içindeki temel `<text>` öğeleri vektörel metin kaynağı olarak çıkarılabilir. Kat ölçeği iki plan noktası ve gerçek metre mesafesiyle `unitsPerMeter` olarak saklanabilir; alan yoksa eski belgeler plan birimleriyle çalışmaya devam eder.
+
+### Semantik metin katmanı
+
+Geometri dedektörleri alan sınırını bulur; metin katmanı alanın ne olduğunu yalnızca öneri olarak sunar. Sonuçlar kullanıcı onayına kadar `MapDocument`'e yazılmaz.
+
+Desteklenen metin kaynakları:
+
+- dış `TextRecognitionProvider` (isteğe bağlı; raster OCR pakete gömülü değildir)
+- SVG içindeki temel vektörel `<text>` öğeleri (`source: vector`)
+- toolbar’daki **Metin etiketi** aracı (`source: manual`)
+
+OCR sağlayıcısı yoksa editorün diğer işlevleri aynen çalışır. Raster OCR self-hosted veya tenant tarafında `setTextRecognitionProvider` ile bağlanır; ana editor paketi belirli bir OCR kütüphanesine bağımlı değildir.
+
+```ts
+editor.setTextRecognitionProvider({
+  async recognize({ imageData, planSize, floorId }) {
+    // self-hosted / tenant OCR
+    return [{ text: 'CAFE', boundingBox: { x: 10, y: 12, width: 8, height: 2 }, confidence: 0.9 }];
+  }
+});
+await editor.recognizeText();
+editor.matchTexts();
+editor.acceptSemanticSuggestion(suggestionId);
+```
+
+Genel sözlük etiketleri (`MAĞAZA`, `WC`, …) yalnız `type` önerir; gerçek marka/isim metinleri `label` önerir. `DEPO` / `TEKNİK` / `COMMON-AREA` ziyaretçi mağaza listesine varsayılan olarak dahil edilmez. Onaylı semantik değişiklikler undo/redo ve 3D önizlemeye yansır.
 
 ## Komutlar
 
@@ -66,4 +92,4 @@ PNG/JPEG planlar yüklenirken renk çeşitliliği analiz edilir. Renkli dolgulu 
 
 `onEvent` abonelikten çıkmak için bir fonksiyon döndürür. Bilinmeyen kat, alan veya mağaza kimliği ile uyumsuz belge sürümü açık bir hata üretir.
 
-Editor public API: `load`, `setFloor`, `setBackground`, `startPolygon`, `finishPolygon`, `cancelDrawing`, `selectSpace`, `updateSpace`, `deleteSpace`, `undo`, `redo`, `exportDocument`, `onEvent` ve idempotent `destroy`.
+Editor public API: `load`, `setFloor`, `setBackground`, `startPolygon`, `finishPolygon`, `cancelDrawing`, `selectSpace`, `updateSpace`, `deleteSpace`, `undo`, `redo`, `exportDocument`, `exportSessionMetadata`, `setTextRecognitionProvider`, `recognizeText`, `setDetectedTexts`, `addManualText`, `updateDetectedText`, `removeDetectedText`, `matchTexts`, `acceptSemanticSuggestion`, `rejectSemanticSuggestion`, `onEvent` ve idempotent `destroy`.

@@ -4,7 +4,13 @@ export { naturalSizeToPlanSize, planPointToScreen, screenPointToPlan } from './c
 export { ColorRegionDetector, colorDistance, detectRegions, sampleImageColor, selectBestDetectionAttempt, simplifyContour } from './detect-regions';
 export { LineBoundaryDetector, adaptiveWallMask } from './line-boundary-detector';
 export { analyzePlanImage } from './plan-analysis';
+export { normalizeText, ocrTolerantKey, isLowValueTechnicalText, isMeasureOrSheetOrCoordinate, looksLikeBrandOrProperName } from './normalize-text';
+export { classifyText } from './classify-text';
+export { createDefaultTextDictionary, mergeTextDictionary } from './text-dictionary';
+export { matchTextsToAreas, pointInPolygon, boxIntersectionRatio, distancePointToPolygon, polygonBoundingBox } from './match-texts';
+export { extractSvgTexts } from './extract-svg-text';
+export { TextLayerState } from './text-layer';
 export type { RegionDetector } from './detect-regions';
 export type { PlanSize, ScreenRect } from './coordinates';
-export type { BackgroundChangeOptions, DetectionCandidate, DetectionConfidence, DetectionDebugLayers, DetectionDebugRadius, DetectionMode, DetectionRequest, DetectionResult, DetectorPreference, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpace, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, PlanImageKind, RegionDetectionOptions, SeparationLine, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
+export type { AcceptSemanticSuggestionOptions, BackgroundChangeOptions, BoundingBox2D, DetectedText, DetectedTextSource, DetectionCandidate, DetectionConfidence, DetectionDebugLayers, DetectionDebugRadius, DetectionMode, DetectionRequest, DetectionResult, DetectorPreference, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpace, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, PlanImageKind, RecognizedTextInput, RegionDetectionOptions, SemanticSuggestion, SemanticSuggestionStatus, SemanticTargetKind, SemanticWarning, SeparationLine, SvgTextExtractionResult, TextDictionary, TextDictionaryEntry, TextRecognitionProvider, TextRecognitionRequest, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
 import './style.css';
