@@ -1,6 +1,355 @@
 .wayfinder-container { position: relative; overflow: hidden; touch-action: none; }
 .wayfinder-canvas, .wayfinder-label-layer { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
-.wayfinder-label-layer { overflow: hidden; }
-.wayfinder-label { padding: 5px 9px; border: 1px solid rgb(255 255 255 / 70%); border-radius: 999px; background: rgb(21 27 23 / 88%); color: #fff; box-shadow: 0 2px 10px rgb(0 0 0 / 16%); font: 600 11px/1 system-ui, sans-serif; white-space: nowrap; transition: opacity 160ms, transform 160ms, background 160ms; }
-.wayfinder-label.is-muted { opacity: .28; }
-.wayfinder-label.is-selected { background: #f25f3a; transform: scale(1.1); }
+.wayfinder-label-layer { overflow: hidden; pointer-events: none; }
+.wayfinder-label-layer[data-label-suspended='1'] { visibility: hidden !important; opacity: 0 !important; }
+.wayfinder-label-layer[data-label-revealing='1'] .wayfinder-label {
+  transition: none !important;
+}
+.wayfinder-label {
+  padding: 3px 7px;
+  border: 1px solid rgb(255 255 255 / 55%);
+  border-radius: 999px;
+  background: rgb(28 32 30 / 78%);
+  color: #f7f5f1;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 14%);
+  font: 600 10px/1.1 "Segoe UI", system-ui, sans-serif;
+  white-space: nowrap;
+  letter-spacing: 0.01em;
+  transition: opacity 140ms, transform 140ms, background 140ms;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.wayfinder-label.is-muted { opacity: .22; }
+.wayfinder-label.is-selected {
+  background: #e35a38;
+  transform: scale(1.05);
+  box-shadow: 0 2px 8px rgb(227 90 56 / 28%);
+}
+
+.wayfinder-transfer-overlay {
+  position: absolute;
+  z-index: 5;
+  top: max(16px, env(safe-area-inset-top));
+  left: 50%;
+  display: grid;
+  gap: 8px;
+  width: min(280px, calc(100% - 32px));
+  padding: 12px 16px 10px;
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 18px;
+  background: linear-gradient(145deg, rgb(15 23 42 / 92%), rgb(30 41 59 / 88%));
+  color: #f8fafc;
+  box-shadow: 0 14px 40px rgb(2 6 23 / 32%), inset 0 1px rgb(255 255 255 / 12%);
+  backdrop-filter: blur(18px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  animation: wayfinder-transfer-enter 360ms cubic-bezier(.2, .8, .2, 1) both;
+}
+.wayfinder-transfer-overlay[hidden] { display: none; }
+.wayfinder-transfer-overlay__heading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: #cbd5e1;
+  font: 700 10px/1.2 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+.wayfinder-transfer-overlay__icon {
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 6px;
+  background: rgb(45 212 191 / 16%);
+  color: #5eead4;
+  font-size: 16px;
+  line-height: 1;
+}
+.wayfinder-transfer-overlay__journey {
+  display: grid;
+  grid-template-columns: 1fr 44px 1fr;
+  align-items: center;
+  gap: 10px;
+  min-height: 58px;
+}
+.wayfinder-transfer-overlay__floor {
+  overflow: hidden;
+  padding: 8px 7px;
+  border: 1px solid rgb(148 163 184 / 24%);
+  border-radius: 10px;
+  background: rgb(15 23 42 / 48%);
+  color: #e2e8f0;
+  font: 700 12px/1.1 "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wayfinder-transfer-overlay__floor--target {
+  border-color: rgb(45 212 191 / 42%);
+  background: rgb(13 148 136 / 16%);
+  color: #99f6e4;
+}
+.wayfinder-transfer-overlay__shaft {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 56px;
+  overflow: hidden;
+  border: 1px solid rgb(148 163 184 / 20%);
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgb(15 23 42 / 20%), rgb(51 65 85 / 64%), rgb(15 23 42 / 20%));
+}
+.wayfinder-transfer-overlay__shaft::before,
+.wayfinder-transfer-overlay__shaft::after {
+  position: absolute;
+  left: 50%;
+  width: 1px;
+  height: 12px;
+  background: linear-gradient(transparent, rgb(94 234 212 / 65%), transparent);
+  content: "";
+  transform: translateX(-50%);
+  animation: wayfinder-transfer-spark 1.2s linear infinite;
+}
+.wayfinder-transfer-overlay__shaft::before { animation-delay: -.6s; }
+.wayfinder-transfer-overlay__arrow {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid rgb(153 246 228 / 65%);
+  border-radius: 999px;
+  background: #0f766e;
+  color: #ecfeff;
+  box-shadow: 0 0 18px rgb(45 212 191 / 42%);
+  font: 800 18px/1 "Segoe UI", system-ui, sans-serif;
+  animation: wayfinder-transfer-rise 1.1s ease-in-out infinite;
+}
+.wayfinder-transfer-overlay[data-direction='down'] .wayfinder-transfer-overlay__arrow {
+  animation-name: wayfinder-transfer-descend;
+}
+.wayfinder-transfer-overlay__caption {
+  margin: 0;
+  color: #cbd5e1;
+  font: 600 11px/1.2 "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+}
+@keyframes wayfinder-transfer-rise {
+  0%, 100% { transform: translateY(10px); }
+  50% { transform: translateY(-10px); }
+}
+@keyframes wayfinder-transfer-descend {
+  0%, 100% { transform: translateY(-10px); }
+  50% { transform: translateY(10px); }
+}
+@keyframes wayfinder-transfer-spark {
+  from { top: 100%; opacity: 0; }
+  25% { opacity: .9; }
+  to { top: -24%; opacity: 0; }
+}
+@keyframes wayfinder-transfer-enter {
+  from { opacity: 0; margin-top: -8px; }
+  to { opacity: 1; margin-top: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wayfinder-transfer-overlay,
+  .wayfinder-transfer-overlay__arrow,
+  .wayfinder-transfer-overlay__shaft::before,
+  .wayfinder-transfer-overlay__shaft::after {
+    animation-duration: 1ms;
+    animation-iteration-count: 1;
+  }
+}
+
+.wayfinder-floor-badge {
+  margin: 0;
+  padding: 6px 12px;
+  border: 1px solid rgb(255 255 255 / 70%);
+  border-radius: 8px;
+  background: rgb(22 26 24 / 88%);
+  color: #f4f1ec;
+  font: 700 11px/1.2 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 18%);
+  transition: background 160ms ease, transform 180ms ease, border-color 160ms ease;
+}
+.wayfinder-floor-badge:hover,
+.wayfinder-floor-badge.is-hovered {
+  background: rgb(40 48 44 / 94%);
+  border-color: #e35a38;
+  transform: translateX(2px);
+}
+.wayfinder-floor-badge.is-focused {
+  background: #e35a38;
+  border-color: #e35a38;
+}
+.wayfinder-floor-badge.is-location {
+  background: #1d4ed8;
+  border-color: #93c5fd;
+  box-shadow: 0 0 0 1px rgb(59 130 246 / 45%), 0 2px 12px rgb(37 99 235 / 35%);
+}
+.wayfinder-floor-badge.is-destination {
+  background: #0f766e;
+  border-color: #5eead4;
+}
+.wayfinder-floor-badge.is-location.is-destination {
+  background: linear-gradient(120deg, #1d4ed8 0%, #0f766e 100%);
+  border-color: #93c5fd;
+}
+.wayfinder-floor-badge:focus-visible {
+  outline: 2px solid #f0c9a0;
+  outline-offset: 2px;
+}
+
+.wayfinder-poi {
+  --poi-color: #0d9488;
+  --poi-scale: 1;
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  transform: translate(-50%, -50%) scale(var(--poi-scale));
+  transform-origin: center bottom;
+  transition: transform 160ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.wayfinder-poi:focus-visible {
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+.wayfinder-poi__hit {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+}
+.wayfinder-poi__badge {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--poi-color);
+  color: #fff;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 18%);
+  border: 1.5px solid rgb(255 255 255 / 88%);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+.wayfinder-poi.is-selected .wayfinder-poi__badge {
+  transform: scale(1.08);
+  box-shadow: 0 2px 8px rgb(15 23 42 / 22%);
+}
+.wayfinder-poi__badge .wayfinder-icon {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+.wayfinder-poi__stack {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #fff;
+  font: 700 9px/16px "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+}
+.wayfinder-poi__caption {
+  max-width: 9rem;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 92%);
+  color: #1e293b;
+  border: 1px solid rgb(15 23 42 / 8%);
+  font: 600 10px/1.2 "Segoe UI", system-ui, sans-serif;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px rgb(15 23 42 / 8%);
+}
+
+.wayfinder-kiosk-label {
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgb(15 23 42 / 88%);
+  color: #f8fafc;
+  border: 1px solid rgb(255 255 255 / 35%);
+  font: 700 10px/1.2 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -120%);
+  box-shadow: 0 2px 8px rgb(15 23 42 / 22%);
+}
+.wayfinder-kiosk-label.is-active-kiosk {
+  background: #1d4ed8;
+}
+.wayfinder-kiosk-hit {
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+  -webkit-tap-highlight-color: transparent;
+}
+.wayfinder-kiosk-hit:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 2px;
+}
+
+.wayfinder-compass {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 55%);
+  border-radius: 999px;
+  background: rgb(28 32 30 / 82%);
+  color: #f7f5f1;
+  box-shadow: 0 1px 6px rgb(0 0 0 / 18%);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.wayfinder-compass:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 2px;
+}
+.wayfinder-compass__needle {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  font: 700 12px/1 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.02em;
+  transform-origin: center center;
+  transition: transform 80ms linear;
+  pointer-events: none;
+}

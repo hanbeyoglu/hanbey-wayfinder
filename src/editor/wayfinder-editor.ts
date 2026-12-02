@@ -1,4 +1,16 @@
-import type { MapDocument, Point2D } from '../types';
+import type { FloorArchitecturalDefaults, FloorSurface, MapDocument, MapWall, Point2D, PolygonGeometry, SpaceArchitecturalOverrides } from '../types';
+import {
+  DEFAULT_ARCHITECTURAL_VIEW_OPTIONS,
+  mergeViewOptions,
+  type ArchitecturalViewOptions,
+  type PartialArchitecturalViewOptions
+} from '../architectural-view-options';
+import {
+  ARCH_WALL_HEIGHT_MAX,
+  ARCH_WALL_HEIGHT_MIN,
+  ARCH_WALL_THICKNESS_MAX,
+  ARCH_WALL_THICKNESS_MIN
+} from '../architectural-overrides';
 import { screenPointToPlan, naturalSizeToPlanSize, type PlanSize } from './coordinates';
 import { ColorRegionDetector, detectRegions as findRegions, sampleImageColor } from './detect-regions';
 import { EditorState } from './editor-state';
@@ -6,7 +18,7 @@ import { extractSvgTexts } from './extract-svg-text';
 import { LineBoundaryDetector } from './line-boundary-detector';
 import { analyzePlanImage } from './plan-analysis';
 import { TextLayerState } from './text-layer';
-import type { AcceptSemanticSuggestionOptions, BackgroundChangeOptions, DetectedText, DetectionCandidate, DetectionRequest, DetectionResult, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, RecognizedTextInput, RegionDetectionOptions, SemanticSuggestion, SeparationLine, TextDictionaryEntry, TextRecognitionProvider, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
+import type { AcceptSemanticSuggestionOptions, BackgroundChangeOptions, DetectedText, DetectionCandidate, DetectionRequest, DetectionResult, EditorBackground, EditorBackgroundSource, EditorSessionMetadata, EditorSpace, EditorSpaceUpdate, EditorTool, PlanImageAnalysis, RecognizedTextInput, RegionDetectionOptions, SemanticSuggestion, SeparationLine, TextDictionaryEntry, TextRecognitionProvider, WayfinderEditorEvent, WayfinderEditorEventListener, WayfinderEditorOptions } from './types';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -24,7 +36,7 @@ export class WayfinderEditor {
   private readonly root = document.createElement('div');
   private readonly svg = document.createElementNS(SVG_NS, 'svg');
   private readonly inspector = document.createElement('div');
-  private readonly options: Required<WayfinderEditorOptions>;
+  private readonly options: { planExtent: number; previewViewOptions?: PartialArchitecturalViewOptions };
   private drawingActive = false;
   private destroyed = false;
   private planSize: PlanSize = { width: 100, height: 100 };
@@ -59,14 +71,29 @@ export class WayfinderEditor {
   private separationUndo: SeparationLine[][]=[];
   private separationRedo: SeparationLine[][]=[];
   private suggestedLine:{start:Point2D;end:Point2D}|null=null;
+  private drawingRole:'space'|'floor-footprint'|'walkable'|'common-area'|'void'|'restricted'|'service'='space';
+  private readonly layerState=new Map<string,{visible:boolean;locked:boolean}>();
   private readonly textLayer = new TextLayerState();
   private textDrag: { textId: string; last: Point2D; originCenter: Point2D; originBox: DetectedText['boundingBox'] } | null = null;
   private acceptSuggestionUndo: Array<{ previous: SemanticSuggestion; touchedDocument: boolean }> = [];
   private lastSvgUnsupported: string[] = [];
   private historyLane: Array<'text' | 'separation' | 'document' | 'accept'> = [];
+  /** Oturum önizleme görünümü — MapDocument’e yazılmaz. */
+  private previewViewOptions: ArchitecturalViewOptions;
 
   constructor(private readonly container: HTMLElement, options: WayfinderEditorOptions = {}) {
-    this.options = { planExtent: options.planExtent ?? 100 };
+    this.options = { planExtent: options.planExtent ?? 100, previewViewOptions: options.previewViewOptions };
+    this.previewViewOptions = mergeViewOptions(
+      DEFAULT_ARCHITECTURAL_VIEW_OPTIONS,
+      {
+        roofs: { mode: 'hidden' },
+        units: { wallsVisible: true, wallHeight: 1, wallThickness: 0.14 },
+        labels: { mode: 'adaptive' },
+        floorPlate: { borderVisible: true },
+        shadows: { enabled: true }
+      },
+      options.previewViewOptions
+    );
     this.root.className = 'wayfinder-editor';
     this.root.tabIndex = 0;
     this.root.innerHTML = `
@@ -79,6 +106,13 @@ export class WayfinderEditor {
         <button type="button" data-action="redo" aria-label="İşlemi yinele">Yinele</button>
         <button type="button" data-action="delete" class="is-danger" aria-label="Seçili alanı sil">Sil</button>
       </div>
+      <details class="wayfinder-editor__layers"><summary>Katmanlar</summary>
+        <label><input type="checkbox" data-layer="spaces" checked> Mağazalar</label>
+        <label><input type="checkbox" data-layer="candidates" checked> Algılama adayları</label>
+        <label><input type="checkbox" data-layer="texts" checked> Metinler</label>
+        <span>Kat sınırı · Yürünebilir alan · Servis alanları · Galeri boşlukları · Duvarlar</span>
+        <div class="wayfinder-editor__floor-arch" data-floor-arch></div>
+      </details>
       <div class="wayfinder-editor__guide" role="status"></div>
       <div class="wayfinder-editor__workspace">
         <div class="wayfinder-editor__surface-wrap"></div>
@@ -188,12 +222,20 @@ export class WayfinderEditor {
   setCandidateConfidenceFilter(confidences: ReadonlyArray<DetectionCandidate['confidence']>): void { this.visibleConfidences = new Set(confidences); this.render(); }
   acceptAllCandidates(): void { const visible = this.visibleCandidates; if (visible.length > 100) throw new Error('100’den fazla aday topluca onaylanamaz. Filtreleri daraltın.'); for (const id of visible.map(({ id }) => id)) this.acceptCandidate(id); }
   get detectionCandidates(): readonly DetectionCandidate[] { return structuredClone(this.candidates.filter(({ id }) => !this.rejectedCandidateIds.has(id))); }
-  private get visibleCandidates(): DetectionCandidate[] { return this.candidates.filter(({ id, confidence }) => !this.rejectedCandidateIds.has(id) && this.visibleConfidences.has(confidence)); }
+  private get visibleCandidates(): DetectionCandidate[] { return this.layerState.get('candidates')?.visible===false?[]:this.candidates.filter(({ id, confidence }) => !this.rejectedCandidateIds.has(id) && this.visibleConfidences.has(confidence)); }
   setScaleCalibration(pointA: readonly [number, number], pointB: readonly [number, number], meters: number): number { const value = this.state.setFloorScale(pointA, pointB, meters); this.emitDocumentChange(); this.render(); return value; }
+  setDrawingRole(role:'space'|'floor-footprint'|'walkable'|'common-area'|'void'|'restricted'|'service'):void{this.drawingRole=role;}
+  setLayerVisibility(layer:string,visible:boolean):void{this.layerState.set(layer,{visible,locked:this.layerState.get(layer)?.locked??false});this.render();}
+  setLayerLocked(layer:string,locked:boolean):void{this.layerState.set(layer,{locked,visible:this.layerState.get(layer)?.visible??true});this.render();}
+  setFloorFootprint(geometry:PolygonGeometry):void{this.state.setFloorFootprint(geometry);this.emitDocumentChange();this.render();}
+  addSurface(surface:FloorSurface):void{this.state.addSurface(surface);this.emitDocumentChange();this.render();}
+  addVoid(geometry:PolygonGeometry):void{this.state.addVoid(geometry);this.emitDocumentChange();this.render();}
+  addWall(wall:MapWall):void{this.state.addWall(wall);this.emitDocumentChange();this.render();}
   startScaleCalibration(meters: number): void { if (!Number.isFinite(meters) || meters <= 0) throw new Error('Mesafe pozitif olmalıdır.'); this.scaleCalibration = { meters, points: [] }; this.render(); }
 
   startPolygon(): void {
     this.assertActive();
+    const layer=this.drawingRole==='floor-footprint'?'footprint':this.drawingRole==='void'?'voids':this.drawingRole==='space'?'spaces':this.drawingRole==='walkable'||this.drawingRole==='common-area'?'walkable':'service';if(this.layerState.get(layer)?.locked)throw new Error('Bu katman kilitli; çizim için kilidi açın.');
     this.state.startPolygon();
     this.drawingActive = true;
     this.tool = 'polygon';
@@ -204,6 +246,7 @@ export class WayfinderEditor {
   finishPolygon(): void {
     this.assertActive();
     if (!this.drawingActive) throw new Error('Start polygon drawing first.');
+    if(this.drawingRole!=='space'){const outer=structuredClone(this.state.drawing);if(outer.length<3)throw new Error('A polygon needs at least 3 points.');const geometry={outer,holes:[]};if(this.drawingRole==='floor-footprint')this.state.setFloorFootprint(geometry);else if(this.drawingRole==='void')this.state.addVoid(geometry);else this.state.addSurface({id:`surface-${Date.now()}`,floorId:this.state.floorId!,type:this.drawingRole,geometry});this.state.cancelDrawing();this.drawingActive=false;this.render();this.emitDocumentChange();return;}
     const space = this.state.finishPolygon();
     this.drawingActive = false;
     this.render();
@@ -223,6 +266,7 @@ export class WayfinderEditor {
 
   selectSpace(spaceId: string | null): void {
     this.assertActive();
+    if(spaceId&&this.layerState.get('spaces')?.locked)return;
     this.state.selectSpace(spaceId);
     this.render();
     this.emit({ type: 'selection-changed', spaceId });
@@ -234,7 +278,41 @@ export class WayfinderEditor {
     this.render();
     this.emit({ type: 'space-updated', space });
     if (space.id !== spaceId) this.emit({ type: 'selection-changed', spaceId: space.id });
+    if (update.architectural !== undefined) {
+      this.emit({
+        type: 'space-architecture-changed',
+        floorId: space.floorId,
+        spaceId: space.id,
+        overrides: space.architectural ?? null
+      });
+    }
     this.emitDocumentChange();
+  }
+
+  setSpaceArchitecture(spaceId: string, overrides: SpaceArchitecturalOverrides | null): void {
+    this.updateSpace(spaceId, { architectural: overrides });
+  }
+
+  setFloorArchitecture(floorId: string, defaults: FloorArchitecturalDefaults | null): void {
+    this.assertActive();
+    const floor = this.state.setFloorArchitecture(floorId, defaults);
+    this.render();
+    this.emit({
+      type: 'floor-architecture-changed',
+      floorId,
+      defaults: floor.architectural ?? null
+    });
+    this.emitDocumentChange();
+  }
+
+  setPreviewViewOptions(partial: PartialArchitecturalViewOptions): void {
+    this.assertActive();
+    this.previewViewOptions = mergeViewOptions(this.previewViewOptions, partial);
+    this.emit({ type: 'view-options-changed', viewOptions: structuredClone(this.previewViewOptions) });
+  }
+
+  getPreviewViewOptions(): ArchitecturalViewOptions {
+    return structuredClone(this.previewViewOptions);
   }
 
   deleteSpace(spaceId = this.state.selectedSpaceId): void {
@@ -489,12 +567,38 @@ export class WayfinderEditor {
 
   private readonly onChange = (event: Event): void => {
     const input = event.target;
-    if(input instanceof HTMLInputElement&&input.dataset.debugLayer){input.checked?this.debugLayersVisible.add(input.dataset.debugLayer):this.debugLayersVisible.delete(input.dataset.debugLayer);this.render();return;}
-    if(input instanceof HTMLSelectElement&&input.dataset.debugRadius){this.debugRadius=Number(input.value);this.render();return;}
-    if (input instanceof HTMLInputElement && input.dataset.confidenceFilter) { const selected = [...this.root.querySelectorAll<HTMLInputElement>('[data-confidence-filter]:checked')].map(({ dataset }) => dataset.confidenceFilter as DetectionCandidate['confidence']); this.setCandidateConfidenceFilter(selected); return; }
+    if (input instanceof HTMLInputElement && input.dataset.layer) {
+      this.setLayerVisibility(input.dataset.layer, input.checked);
+      return;
+    }
+    if (input instanceof HTMLInputElement && input.dataset.debugLayer) {
+      input.checked ? this.debugLayersVisible.add(input.dataset.debugLayer) : this.debugLayersVisible.delete(input.dataset.debugLayer);
+      this.render();
+      return;
+    }
+    if (input instanceof HTMLSelectElement && input.dataset.debugRadius) {
+      this.debugRadius = Number(input.value);
+      this.render();
+      return;
+    }
+    if (input instanceof HTMLInputElement && input.dataset.confidenceFilter) {
+      const selected = [...this.root.querySelectorAll<HTMLInputElement>('[data-confidence-filter]:checked')].map(({ dataset }) => dataset.confidenceFilter as DetectionCandidate['confidence']);
+      this.setCandidateConfidenceFilter(selected);
+      return;
+    }
     if (input instanceof HTMLInputElement && input.dataset.textField === 'text' && this.textLayer.selectedTextId) {
       this.updateDetectedText(this.textLayer.selectedTextId, { text: input.value });
       return;
+    }
+    if (input instanceof HTMLInputElement || input instanceof HTMLSelectElement) {
+      if (input.dataset.floorArch) {
+        this.handleFloorArchChange(input);
+        return;
+      }
+      if (input.dataset.spaceArch) {
+        this.handleSpaceArchChange(input);
+        return;
+      }
     }
     if (!(input instanceof HTMLInputElement) || !input.dataset.field || !this.state.selectedSpaceId) return;
     const value = input.dataset.field === 'height' ? Number(input.value) : input.value;
@@ -619,7 +723,11 @@ export class WayfinderEditor {
     if(this.detectionDebug)for(const entry of this.seedHistory){const marker=document.createElementNS(SVG_NS,'circle');marker.setAttribute('cx',String(entry.plan[0]));marker.setAttribute('cy',String(entry.plan[1]));marker.setAttribute('r','.9');marker.setAttribute('class','wayfinder-editor__history-seed');nodes.push(marker);}
     if (this.detectionMarker) { const marker = document.createElementNS(SVG_NS, 'circle'); marker.setAttribute('cx', String(this.detectionMarker[0])); marker.setAttribute('cy', String(this.detectionMarker[1])); marker.setAttribute('r', '1.2'); marker.setAttribute('class', 'wayfinder-editor__sample-marker'); nodes.push(marker); }
     if (this.detectionSampling||this.lineSampling) { const overlay = document.createElementNS(SVG_NS, 'text'); overlay.setAttribute('x', String(this.view.x + this.view.width / 2)); overlay.setAttribute('y', String(this.view.y + this.view.height * .08)); overlay.setAttribute('text-anchor', 'middle'); overlay.setAttribute('class', 'wayfinder-editor__sample-overlay'); overlay.textContent = this.lineSampling?'Bulmak istediğiniz mağazanın boş iç kısmına tıklayın. Duvar, yazı veya kolon seçmeyin.':'Örnek mağazanın boş dolgu alanına tıklayın'; nodes.push(overlay); }
-    for (const space of this.state.visibleSpaces) {
+    const floorGeometry=this.state.document?.floorGeometries.find(item=>item.floorId===this.state.floorId);
+    if(floorGeometry&&this.layerState.get('footprint')?.visible!==false){const semantic=document.createElementNS(SVG_NS,'polygon');semantic.setAttribute('points',floorGeometry.footprint.outer.map(([x,y])=>`${x},${y}`).join(' '));semantic.setAttribute('fill','none');semantic.setAttribute('stroke','#0f766e');semantic.setAttribute('stroke-width','.35');nodes.push(semantic);}
+    if(floorGeometry&&this.layerState.get('voids')?.visible!==false)for(const item of floorGeometry.voids){const semantic=document.createElementNS(SVG_NS,'polygon');semantic.setAttribute('points',item.outer.map(([x,y])=>`${x},${y}`).join(' '));semantic.setAttribute('fill','rgba(30,41,59,.18)');semantic.setAttribute('stroke','#334155');semantic.setAttribute('stroke-dasharray','1 1');nodes.push(semantic);}
+    for(const surface of this.state.document?.surfaces.filter(item=>item.floorId===this.state.floorId)??[]){const layer=surface.type==='walkable'||surface.type==='common-area'?'walkable':'service';if(this.layerState.get(layer)?.visible===false)continue;const semantic=document.createElementNS(SVG_NS,'polygon');semantic.setAttribute('points',surface.geometry.outer.map(([x,y])=>`${x},${y}`).join(' '));semantic.setAttribute('fill',layer==='walkable'?'rgba(14,165,233,.13)':'rgba(100,116,139,.15)');semantic.setAttribute('stroke',layer==='walkable'?'#0284c7':'#64748b');semantic.setAttribute('stroke-width','.25');nodes.push(semantic);}
+    for (const space of (this.layerState.get('spaces')?.visible===false?[]:this.state.visibleSpaces)) {
       const polygon = document.createElementNS(SVG_NS, 'polygon');
       polygon.setAttribute('points', space.polygon.map(([x, y]) => `${x},${y}`).join(' '));
       polygon.setAttribute('class', `wayfinder-editor__space${space.id === this.state.selectedSpaceId ? ' is-selected' : ''}`);
@@ -690,24 +798,233 @@ export class WayfinderEditor {
 
   private renderViewBox(): void { this.svg.setAttribute('viewBox', `${this.view.x} ${this.view.y} ${this.view.width} ${this.view.height}`); }
 
+  private handleSpaceArchChange(input: HTMLInputElement | HTMLSelectElement): void {
+    const spaceId = this.state.selectedSpaceId;
+    if (!spaceId) return;
+    const key = input.dataset.spaceArch!;
+    const space = this.state.selectedSpace;
+    if (!space) return;
+    if (key === 'use-default') {
+      if ((input as HTMLInputElement).checked) {
+        this.setSpaceArchitecture(spaceId, null);
+        return;
+      }
+      const defaults = this.previewViewOptions.units;
+      const floorDefaults = this.state.floorId ? this.state.getFloorArchitecture(this.state.floorId) : undefined;
+      this.setSpaceArchitecture(spaceId, {
+        wallHeight: floorDefaults?.unitWallHeight ?? defaults.wallHeight,
+        wallThickness: floorDefaults?.unitWallThickness ?? defaults.wallThickness
+      });
+      return;
+    }
+    const current = { ...(space.architectural ?? {}) };
+    if (key === 'wallHeight' || key === 'wallThickness') {
+      current[key] = Number((input as HTMLInputElement).value);
+    } else if (key === 'roofMode') {
+      const value = input.value as SpaceArchitecturalOverrides['roofMode'];
+      if (value === 'inherit') delete current.roofMode;
+      else current.roofMode = value;
+    }
+    this.setSpaceArchitecture(spaceId, current);
+  }
+
+  private handleFloorArchChange(input: HTMLInputElement | HTMLSelectElement): void {
+    const floorId = this.state.floorId;
+    if (!floorId) return;
+    const key = input.dataset.floorArch!;
+    const current = { ...(this.state.getFloorArchitecture(floorId) ?? {}) };
+    if (key === 'unitWallHeight' || key === 'unitWallThickness' || key === 'borderHeight' || key === 'borderThickness') {
+      current[key] = Number((input as HTMLInputElement).value);
+    } else if (key === 'borderVisible') {
+      current.borderVisible = (input as HTMLInputElement).checked;
+    } else if (key === 'roofMode') {
+      current.roofMode = input.value as FloorArchitecturalDefaults['roofMode'];
+    }
+    this.setFloorArchitecture(floorId, current);
+  }
+
+  private buildSpaceArchitectureSection(space: EditorSpace): HTMLElement {
+    const details = document.createElement('details');
+    details.className = 'wayfinder-editor__arch';
+    details.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = '3D görünüm';
+    details.append(summary);
+
+    const defaults = this.previewViewOptions.units;
+    const floorDefaults = this.state.floorId ? this.state.getFloorArchitecture(this.state.floorId) : undefined;
+    const wallHeightDefault = floorDefaults?.unitWallHeight ?? defaults.wallHeight;
+    const wallThicknessDefault = floorDefaults?.unitWallThickness ?? defaults.wallThickness;
+    const arch = space.architectural;
+    const wallHeight = arch?.wallHeight ?? wallHeightDefault;
+    const wallThickness = arch?.wallThickness ?? wallThicknessDefault;
+
+    const useDefault = document.createElement('label');
+    useDefault.className = 'wayfinder-editor__arch-check';
+    const useDefaultInput = document.createElement('input');
+    useDefaultInput.type = 'checkbox';
+    useDefaultInput.dataset.spaceArch = 'use-default';
+    useDefaultInput.checked = !arch;
+    useDefault.append(useDefaultInput, ' Varsayılanı kullan');
+    details.append(useDefault);
+
+    const heightLabel = document.createElement('label');
+    heightLabel.textContent = `Duvar yüksekliği (varsayılan ${wallHeightDefault})`;
+    const heightNumber = document.createElement('input');
+    heightNumber.type = 'number';
+    heightNumber.min = String(ARCH_WALL_HEIGHT_MIN);
+    heightNumber.max = String(ARCH_WALL_HEIGHT_MAX);
+    heightNumber.step = '0.05';
+    heightNumber.value = String(wallHeight);
+    heightNumber.dataset.spaceArch = 'wallHeight';
+    heightNumber.disabled = !arch && useDefaultInput.checked;
+    const heightRange = document.createElement('input');
+    heightRange.type = 'range';
+    heightRange.min = String(ARCH_WALL_HEIGHT_MIN);
+    heightRange.max = String(ARCH_WALL_HEIGHT_MAX);
+    heightRange.step = '0.05';
+    heightRange.value = String(wallHeight);
+    heightRange.dataset.spaceArch = 'wallHeight';
+    heightRange.disabled = heightNumber.disabled;
+    heightLabel.append(heightNumber, heightRange);
+    details.append(heightLabel);
+
+    const thickLabel = document.createElement('label');
+    thickLabel.textContent = `Duvar kalınlığı (varsayılan ${wallThicknessDefault})`;
+    const thickNumber = document.createElement('input');
+    thickNumber.type = 'number';
+    thickNumber.min = String(ARCH_WALL_THICKNESS_MIN);
+    thickNumber.max = String(ARCH_WALL_THICKNESS_MAX);
+    thickNumber.step = '0.01';
+    thickNumber.value = String(wallThickness);
+    thickNumber.dataset.spaceArch = 'wallThickness';
+    thickNumber.disabled = heightNumber.disabled;
+    const thickRange = document.createElement('input');
+    thickRange.type = 'range';
+    thickRange.min = String(ARCH_WALL_THICKNESS_MIN);
+    thickRange.max = String(ARCH_WALL_THICKNESS_MAX);
+    thickRange.step = '0.01';
+    thickRange.value = String(wallThickness);
+    thickRange.dataset.spaceArch = 'wallThickness';
+    thickRange.disabled = heightNumber.disabled;
+    thickLabel.append(thickNumber, thickRange);
+    details.append(thickLabel);
+
+    const roofLabel = document.createElement('label');
+    roofLabel.textContent = 'Üst yüzey';
+    const roofSelect = document.createElement('select');
+    roofSelect.dataset.spaceArch = 'roofMode';
+    roofSelect.disabled = heightNumber.disabled;
+    for (const [value, text, title] of [
+      ['inherit', 'Varsayılanı kullan', ''],
+      ['hidden', 'Gizli', 'Mağazanın içi görünür'],
+      ['transparent', 'Yarı saydam', 'Üst yüzey yarı saydam'],
+      ['solid', 'Kapalı — mağaza renginde', 'Mağaza üstten kapanır']
+    ] as const) {
+      const option = new Option(text, value, false, (arch?.roofMode ?? 'inherit') === value);
+      if (title) option.title = title;
+      roofSelect.add(option);
+    }
+    roofLabel.append(roofSelect);
+    details.append(roofLabel);
+
+    return details;
+  }
+
+  private renderFloorArchitectureSection(): void {
+    const host = this.root.querySelector<HTMLElement>('[data-floor-arch]');
+    if (!host) return;
+    host.replaceChildren();
+    const floorId = this.state.floorId;
+    if (!floorId) return;
+    const arch = this.state.getFloorArchitecture(floorId) ?? {};
+    const base = this.previewViewOptions;
+    const details = document.createElement('details');
+    details.className = 'wayfinder-editor__arch';
+    const summary = document.createElement('summary');
+    summary.textContent = '3D kat ayarları';
+    details.append(summary);
+
+    const addNumber = (key: string, labelText: string, value: number, min: number, max: number, step: number): void => {
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      const number = document.createElement('input');
+      number.type = 'number';
+      number.min = String(min);
+      number.max = String(max);
+      number.step = String(step);
+      number.value = String(value);
+      number.dataset.floorArch = key;
+      const range = document.createElement('input');
+      range.type = 'range';
+      range.min = String(min);
+      range.max = String(max);
+      range.step = String(step);
+      range.value = String(value);
+      range.dataset.floorArch = key;
+      label.append(number, range);
+      details.append(label);
+    };
+
+    addNumber('unitWallHeight', 'Varsayılan duvar yüksekliği', arch.unitWallHeight ?? base.units.wallHeight, ARCH_WALL_HEIGHT_MIN, ARCH_WALL_HEIGHT_MAX, 0.05);
+    addNumber('unitWallThickness', 'Varsayılan duvar kalınlığı', arch.unitWallThickness ?? base.units.wallThickness, ARCH_WALL_THICKNESS_MIN, ARCH_WALL_THICKNESS_MAX, 0.01);
+
+    const borderCheck = document.createElement('label');
+    borderCheck.className = 'wayfinder-editor__arch-check';
+    borderCheck.title = 'Katın çevresindeki yükseltilmiş sınırı gösterir.';
+    const borderInput = document.createElement('input');
+    borderInput.type = 'checkbox';
+    borderInput.dataset.floorArch = 'borderVisible';
+    borderInput.checked = arch.borderVisible ?? base.floorPlate.borderVisible;
+    borderCheck.append(borderInput, ' Kat dış duvarı');
+    details.append(borderCheck);
+
+    addNumber('borderHeight', 'Dış duvar yüksekliği', arch.borderHeight ?? base.floorPlate.borderHeight, 0.05, 2, 0.05);
+    addNumber('borderThickness', 'Dış duvar kalınlığı', arch.borderThickness ?? base.floorPlate.borderThickness, 0.05, 1, 0.05);
+
+    const roofLabel = document.createElement('label');
+    roofLabel.textContent = 'Varsayılan üst yüzey';
+    const roofSelect = document.createElement('select');
+    roofSelect.dataset.floorArch = 'roofMode';
+    for (const [value, text] of [
+      ['hidden', 'Gizli'],
+      ['transparent', 'Yarı saydam'],
+      ['solid', 'Kapalı — mağaza renginde']
+    ] as const) {
+      roofSelect.add(new Option(text, value, false, (arch.roofMode ?? base.roofs.mode) === value));
+    }
+    roofLabel.append(roofSelect);
+    details.append(roofLabel);
+    host.append(details);
+  }
+
   private renderInspector(): void {
     const space = this.state.selectedSpace;
     if (!space) this.inspector.innerHTML = '<p class="wayfinder-editor__empty"><strong>Alan seçilmedi</strong><span>Düzenlemek için bir alan çizin veya seçin.</span></p>';
     else {
-    const fields: Array<[keyof EditorSpaceUpdate, string, string]> = [
-      ['id', 'ID', 'text'], ['label', 'Label', 'text'], ['type', 'Type', 'text'], ['categoryId', 'Category ID', 'text'],
-      ['externalStoreId', 'External store ID', 'text'], ['height', 'Height', 'number']
-    ];
-    this.inspector.replaceChildren();
-    const heading = document.createElement('h2'); heading.textContent = 'Alan bilgileri'; this.inspector.append(heading);
-    for (const [field, labelText, type] of fields) {
-      const label = document.createElement('label'); label.textContent = labelText;
-      const input = document.createElement('input'); input.type = type; input.dataset.field = field;
-      input.value = String(space[field] ?? ''); input.setAttribute('aria-label', labelText);
-      if (type === 'number') { input.min = '0.1'; input.step = '0.1'; }
-      label.append(input); this.inspector.append(label);
+      const fields: Array<['id' | 'label' | 'type' | 'categoryId' | 'externalStoreId' | 'height', string, string]> = [
+        ['id', 'ID', 'text'], ['label', 'Label', 'text'], ['type', 'Type', 'text'], ['categoryId', 'Category ID', 'text'],
+        ['externalStoreId', 'External store ID', 'text'], ['height', 'Alan yüksekliği (legacy)', 'number']
+      ];
+      this.inspector.replaceChildren();
+      const heading = document.createElement('h2');
+      heading.textContent = 'Alan bilgileri';
+      this.inspector.append(heading);
+      for (const [field, labelText, type] of fields) {
+        const label = document.createElement('label');
+        label.textContent = labelText;
+        const input = document.createElement('input');
+        input.type = type;
+        input.dataset.field = field;
+        input.value = String(space[field as keyof typeof space] ?? '');
+        input.setAttribute('aria-label', labelText);
+        if (type === 'number') { input.min = '0.1'; input.step = '0.1'; }
+        label.append(input);
+        this.inspector.append(label);
+      }
+      this.inspector.append(this.buildSpaceArchitectureSection(space));
     }
-    }
+    this.renderFloorArchitectureSection();
     if (this.detectionCandidates.length || this.lastDetectionResult || this.selectedSample) {
       const section = document.createElement('section'); section.className = 'wayfinder-editor__candidates';
       const visible = this.visibleCandidates, heading = document.createElement('h2'); heading.textContent = `Önerilen alanlar (${visible.length}/${this.detectionCandidates.length})`; section.append(heading);

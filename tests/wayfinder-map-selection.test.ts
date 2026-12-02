@@ -5,6 +5,10 @@ vi.mock('three', async (importOriginal) => {
   const actual = await importOriginal<typeof import('three')>();
   class WebGLRenderer {
     readonly domElement = document.createElement('canvas');
+    shadowMap = { enabled: false, type: 0 };
+    outputColorSpace = '';
+    toneMapping = 0;
+    toneMappingExposure = 1;
     setPixelRatio(): void {}
     setClearColor(): void {}
     setSize(): void {}
@@ -23,7 +27,9 @@ vi.mock('three/examples/jsm/controls/OrbitControls.js', async () => {
     minDistance = 0;
     maxDistance = Infinity;
     maxPolarAngle = Math.PI;
-    update(): void {}
+    update(): boolean {
+      return false;
+    }
     dispose(): void {}
   }
   return { OrbitControls };
@@ -105,5 +111,129 @@ describe('WayfinderMap store references', () => {
   it('selects the correct area through showStore(externalStoreId)', () => {
     expect(selectionEvent(documentWithSpace({ externalStoreId: 'external-42' }), (map) => map.showStore('external-42')))
       .toMatchObject({ type: 'selection-changed', spaceId: 'space-1', storeId: 'external-42' });
+  });
+});
+
+describe('WayfinderMap pointer gesture selection', () => {
+  beforeAll(() => {
+    if (typeof globalThis.PointerEvent === 'undefined') {
+      class PointerEventPolyfill extends MouseEvent {
+        pointerId: number;
+        pointerType: string;
+        isPrimary: boolean;
+        constructor(type: string, init: PointerEventInit = {}) {
+          super(type, init);
+          this.pointerId = init.pointerId ?? 1;
+          this.pointerType = init.pointerType ?? 'mouse';
+          this.isPrimary = init.isPrimary ?? true;
+        }
+      }
+      globalThis.PointerEvent = PointerEventPolyfill as unknown as typeof PointerEvent;
+    }
+  });
+
+  function createMap(doc: MapDocument) {
+    const container = documentBodyContainer();
+    const map = new WayfinderMap(container);
+    const events: WayfinderEvent[] = [];
+    map.onEvent((event) => events.push(event));
+    map.load(doc);
+    const canvas = container.querySelector('canvas')!;
+    return { map, canvas, events };
+  }
+
+  function dispatchPointer(
+    canvas: HTMLElement,
+    type: string,
+    init: Partial<PointerEventInit> & { clientX: number; clientY: number }
+  ) {
+    canvas.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        pointerType: 'mouse',
+        button: 0,
+        buttons: type === 'pointerup' ? 0 : 1,
+        ...init
+      })
+    );
+  }
+
+  it('does not select after drag even if release is over a store mesh path', () => {
+    const { map, canvas, events } = createMap(documentWithSpace({ externalStoreId: 'external-42' }));
+    dispatchPointer(canvas, 'pointerdown', { clientX: 10, clientY: 10 });
+    dispatchPointer(canvas, 'pointermove', { clientX: 40, clientY: 40 });
+    // Simulate OrbitControls start
+    (map as unknown as { controls: { dispatchEvent: (e: { type: string }) => void } }).controls.dispatchEvent({
+      type: 'start'
+    });
+    dispatchPointer(canvas, 'pointerup', { clientX: 40, clientY: 40 });
+    expect(events.filter((e) => e.type === 'selection-changed')).toHaveLength(0);
+    map.destroy();
+  });
+
+  it('OrbitControls start alone does not cancel a still click', () => {
+    const { map, canvas, events } = createMap(documentWithSpace({ externalStoreId: 'external-42' }));
+    const hit = { kind: 'space' as const, id: 'space-1' };
+    (map as unknown as { hitTestAtClient: () => typeof hit }).hitTestAtClient = () => hit;
+    dispatchPointer(canvas, 'pointerdown', { clientX: 100, clientY: 100 });
+    (map as unknown as { controls: { dispatchEvent: (e: { type: string }) => void } }).controls.dispatchEvent({
+      type: 'start'
+    });
+    (map as unknown as { controls: { dispatchEvent: (e: { type: string }) => void } }).controls.dispatchEvent({
+      type: 'end'
+    });
+    dispatchPointer(canvas, 'pointerup', { clientX: 101, clientY: 100 });
+    const selections = events.filter((e) => e.type === 'selection-changed');
+    expect(selections).toHaveLength(1);
+    expect(selections[0]).toMatchObject({ spaceId: 'space-1' });
+    map.destroy();
+  });
+
+  it('does not select when pointer moves beyond threshold even without controlsMoved', () => {
+    const { map, canvas, events } = createMap(documentWithSpace({ externalStoreId: 'external-42' }));
+    const hit = { kind: 'space' as const, id: 'space-1' };
+    (map as unknown as { hitTestAtClient: () => typeof hit }).hitTestAtClient = () => hit;
+    dispatchPointer(canvas, 'pointerdown', { clientX: 10, clientY: 10 });
+    dispatchPointer(canvas, 'pointermove', { clientX: 40, clientY: 40 });
+    dispatchPointer(canvas, 'pointerup', { clientX: 40, clientY: 40 });
+    expect(events.filter((e) => e.type === 'selection-changed')).toHaveLength(0);
+    map.destroy();
+  });
+
+  it('clears gesture on pointercancel', () => {
+    const { map, canvas, events } = createMap(documentWithSpace({ externalStoreId: 'external-42' }));
+    dispatchPointer(canvas, 'pointerdown', { clientX: 10, clientY: 10 });
+    canvas.dispatchEvent(
+      new PointerEvent('pointercancel', { bubbles: true, pointerId: 1, pointerType: 'mouse', button: 0 })
+    );
+    dispatchPointer(canvas, 'pointerup', { clientX: 10, clientY: 10 });
+    expect(events.filter((e) => e.type === 'selection-changed')).toHaveLength(0);
+    map.destroy();
+  });
+
+  it('route drag interrupts guidance without selecting a store', () => {
+    const { map, canvas, events } = createMap(documentWithSpace({ externalStoreId: 'external-42' }));
+    // No route graph in this fixture — still verify drag gate
+    dispatchPointer(canvas, 'pointerdown', { clientX: 20, clientY: 20 });
+    (map as unknown as { controls: { dispatchEvent: (e: { type: string }) => void } }).controls.dispatchEvent({
+      type: 'start'
+    });
+    dispatchPointer(canvas, 'pointermove', { clientX: 50, clientY: 55 });
+    dispatchPointer(canvas, 'pointerup', { clientX: 50, clientY: 55 });
+    expect(events.some((e) => e.type === 'selection-changed')).toBe(false);
+    map.destroy();
+  });
+
+  it('emits selection-changed once on semantic click and soft-focuses', () => {
+    const { map, canvas, events } = createMap(documentWithSpace({ externalStoreId: 'external-42' }));
+    const hit = { kind: 'space' as const, id: 'space-1' };
+    (map as unknown as { hitTestAtClient: () => typeof hit }).hitTestAtClient = () => hit;
+    dispatchPointer(canvas, 'pointerdown', { clientX: 120, clientY: 120 });
+    dispatchPointer(canvas, 'pointerup', { clientX: 122, clientY: 121 });
+    expect(events.filter((e) => e.type === 'selection-changed')).toHaveLength(1);
+    expect((map as unknown as { restoringPose: unknown }).restoringPose).not.toBeNull();
+    map.destroy();
   });
 });

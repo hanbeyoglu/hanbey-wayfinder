@@ -5,6 +5,7 @@ export default defineConfig({
     lib: {
       entry: { wayfinder: 'src/index.ts', editor: 'src/editor/index.ts' },
       name: 'HanbeyWayfinder',
+      formats: ['es'],
       fileName: (_format, entryName) => `${entryName}.js`
     },
     cssCodeSplit: true,

@@ -52,7 +52,7 @@ describe('map validation', () => {
   });
 
   it('rejects unsupported schema versions', () => {
-    const invalid = { ...sampleMap, schemaVersion: '2.0' };
+    const invalid = { ...sampleMap, schemaVersion: '3.0' };
     expect(() => validateMapDocument(invalid as typeof sampleMap)).toThrow('Unsupported schemaVersion');
   });
 });

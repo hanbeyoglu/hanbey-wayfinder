@@ -1,16 +1,18 @@
-import type { MapDocument, MapFilter, MapSpace } from './types';
+import type { MapDocument, MapDocumentV2, MapFilter, MapSpace } from './types';
 import { validateMapDocument } from './validation';
+import { normalizeMapDocument } from './map-document';
 
 export class MapState {
-  document: MapDocument | null = null;
+  document: MapDocumentV2 | null = null;
   floorId: string | null = null;
   filter: MapFilter | null = null;
   selectedSpaceId: string | null = null;
 
   load(document: MapDocument): void {
     validateMapDocument(document);
-    this.document = document;
-    this.floorId = document.floors[0]!.id;
+    const normalized=normalizeMapDocument(document).document;
+    this.document = normalized;
+    this.floorId = normalized.floors[0]!.id;
     this.filter = null;
     this.selectedSpaceId = null;
   }

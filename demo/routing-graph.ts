@@ -1,0 +1,287 @@
+import type { MapKiosk, RouteEdge, RouteNode, RoutingGraph } from '../src/routing-types';
+
+const F = 'gallery-l0';
+
+const n = (
+  id: string,
+  x: number,
+  y: number,
+  kind: RouteNode['kind'],
+  extra: Partial<RouteNode> = {}
+): RouteNode => ({
+  id,
+  floorId: F,
+  position: [x, y],
+  kind,
+  accessible: true,
+  ...extra
+});
+
+const e = (id: string, from: string, to: string, extra: Partial<RouteEdge> = {}): RouteEdge => ({
+  id,
+  from,
+  to,
+  bidirectional: true,
+  accessible: true,
+  status: 'active',
+  ...extra
+});
+
+/**
+ * Atlas Gallery L0 — koridor merkez hatları.
+ * Güney Y=14.0 · Kuzey Y=31.45 · Batı X=5.8 · Doğu link X=52.25 · Servis X=54.75
+ * Köprüler X=28.65 / 40.65 · Doğu mağaza aisle X=60.6
+ */
+export const demoRoutingGraph: RoutingGraph = {
+  nodes: [
+    n('n-kiosk', 27.4, 14.0, 'kiosk'),
+
+    n('p-s-03', 3.5, 14.0, 'path'),
+    n('p-s-05', 5.4, 14.0, 'path'),
+    n('p-s-10', 10.6, 14.0, 'path'),
+    n('p-s-16', 16.5, 14.0, 'junction'),
+    n('p-s-19', 19.2, 14.0, 'path'),
+    n('p-s-26', 26.2, 14.0, 'junction'),
+    n('p-s-28', 28.65, 14.0, 'junction'),
+    n('p-s-32', 32.4, 14.0, 'junction'),
+    n('p-s-34', 34.4, 14.0, 'junction'),
+    n('p-s-36', 35.8, 14.0, 'junction'),
+    n('p-s-36b', 36.4, 14.0, 'junction'),
+    n('p-s-40', 40.65, 14.0, 'junction'),
+    n('p-s-44', 44.0, 14.0, 'path'),
+    n('p-s-48', 48.0, 14.0, 'path'),
+    n('p-s-52', 52.25, 14.0, 'junction'),
+
+    n('p-n-03', 3.5, 31.45, 'path'),
+    n('p-n-05', 5.5, 31.45, 'path'),
+    n('p-n-12', 12.0, 31.45, 'path'),
+    n('p-n-10', 10.1, 31.45, 'path'),
+    n('p-n-16', 16.5, 31.45, 'junction'),
+    n('p-n-22', 22.0, 31.45, 'path'),
+    n('p-n-28', 28.65, 31.45, 'junction'),
+    n('p-n-32', 32.75, 31.45, 'path'),
+    n('p-n-38', 38.25, 31.45, 'path'),
+    n('p-n-40', 40.65, 31.45, 'junction'),
+    n('p-n-44', 44.0, 31.45, 'path'),
+    n('p-n-50', 50.25, 31.45, 'path'),
+    n('p-n-52', 52.25, 31.45, 'junction'),
+
+    n('p-w-18', 5.8, 18.75, 'path'),
+    n('p-w-22', 5.8, 22.5, 'junction'),
+    n('p-w-25', 5.8, 24.5, 'path'),
+    n('p-w-27', 5.8, 27.0, 'junction'),
+    n('p-w-28', 5.8, 28.9, 'junction'),
+
+    n('p-bw-22', 28.65, 22.5, 'junction'),
+    n('p-be-22', 40.65, 22.5, 'junction'),
+
+    n('p-e-14', 52.25, 18.5, 'path'),
+    n('p-e-22', 52.25, 22.5, 'junction'),
+    n('p-e-28', 52.25, 28.0, 'path'),
+    n('p-svc', 54.75, 21.0, 'junction'),
+    n('p-lift', 54.75, 19.55, 'connector', { connectorId: 'conn-lift-a', poiId: 'poi-space-g-lift' }),
+    n('p-wc', 54.75, 14.9, 'path', { spaceId: 'g-wc', poiId: 'poi-space-g-wc' }),
+    n('p-food', 58.5, 24.1, 'junction', { spaceId: 'g-core' }),
+    n('p-food-n', 58.5, 31.45, 'path'),
+    n('p-east-se', 57.0, 12.85, 'path'),
+    n('p-east-corner', 60.6, 12.85, 'path'),
+    n('p-east-18', 60.6, 15.25, 'path'),
+    n('p-east-19', 60.6, 20.9, 'path'),
+    n('p-east-20', 60.6, 26.5, 'path'),
+    n('p-east-gap', 57.0, 24.1, 'path'),
+    n('p-east-gap-e', 60.6, 24.1, 'path'),
+    n('p-sweet', 64.5, 24.1, 'path', { spaceId: 'g-24' }),
+    n('p-entry-e', 65.5, 28.7, 'path', { spaceId: 'g-entry-east', poiId: 'poi-space-g-entry-east' }),
+    n('p-east-entry-link', 65.5, 24.1, 'path', { spaceId: 'g-24' }),
+    n('p-lift-apron', 57.5, 18.4, 'path', { spaceId: 'g-lift-b' }),
+    n('p-apron-w', 54.75, 18.4, 'path', { spaceId: 'g-lift' }),
+    n('p-east-apron', 60.25, 18.4, 'path'),
+
+    n('p-lift-w', 5.4, 28.9, 'connector', { connectorId: 'conn-lift-w', poiId: 'poi-space-g-lift-w' }),
+
+    n('p-entry', 2.4, 14.0, 'path', { spaceId: 'g-entry', poiId: 'poi-space-g-entry' }),
+    n('p-entry-s', 32.25, 12.5, 'path'),
+    n('p-entry-s0', 32.25, 1.6, 'path', { spaceId: 'g-entry-south', poiId: 'poi-space-g-entry-south' }),
+    n('p-info', 19.2, 13.7, 'path', { spaceId: 'g-info', poiId: 'poi-space-g-info' }),
+
+    n('e-g-01', 5.4, 12.25, 'entrance', { spaceId: 'g-01' }),
+    n('e-g-02', 10.6, 12.25, 'entrance', { spaceId: 'g-02' }),
+    n('e-g-03', 16.5, 12.25, 'entrance', { spaceId: 'g-03' }),
+    n('e-g-04', 26.2, 12.25, 'entrance', { spaceId: 'g-04' }),
+    n('e-g-05', 35.8, 12.25, 'entrance', { spaceId: 'g-05' }),
+    n('e-g-06', 41.0, 12.25, 'entrance', { spaceId: 'g-06' }),
+    n('e-g-07', 46.05, 12.25, 'entrance', { spaceId: 'g-07' }),
+    n('e-g-08', 51.2, 12.25, 'entrance', { spaceId: 'g-08' }),
+    n('e-g-09', 5.5, 32.9, 'entrance', { spaceId: 'g-09' }),
+    n('e-g-10', 10.1, 32.95, 'entrance', { spaceId: 'g-10' }),
+    n('e-g-11', 27.5, 32.9, 'entrance', { spaceId: 'g-11' }),
+    n('e-g-12', 32.75, 32.9, 'entrance', { spaceId: 'g-12' }),
+    n('e-g-13', 38.25, 32.9, 'entrance', { spaceId: 'g-13' }),
+    n('e-g-14', 44.0, 32.9, 'entrance', { spaceId: 'g-14' }),
+    n('e-g-15', 50.25, 32.9, 'entrance', { spaceId: 'g-15' }),
+    n('e-g-16', 5.25, 18.75, 'entrance', { spaceId: 'g-16' }),
+    n('e-g-17', 5.25, 24.5, 'entrance', { spaceId: 'g-17' }),
+    n('e-g-18', 60.85, 15.25, 'entrance', { spaceId: 'g-18' }),
+    n('e-g-19', 60.85, 20.9, 'entrance', { spaceId: 'g-19' }),
+    n('e-g-20', 60.85, 26.5, 'entrance', { spaceId: 'g-20' }),
+    n('e-g-21', 57.75, 32.9, 'entrance', { spaceId: 'g-21' }),
+    n('e-g-22', 63.25, 32.9, 'entrance', { spaceId: 'g-22' }),
+    n('e-g-23', 62.9, 24.35, 'entrance', { spaceId: 'g-23' }),
+    n('e-g-24', 65.75, 24.1, 'entrance', { spaceId: 'g-24' }),
+
+    n('e-g-info', 19.2, 13.5, 'entrance', { spaceId: 'g-info' }),
+    n('e-g-entry', 1.95, 14.0, 'entrance', { spaceId: 'g-entry' }),
+    n('e-g-entry-south', 32.25, 1.45, 'entrance', { spaceId: 'g-entry-south' }),
+    n('e-g-entry-east', 66.15, 28.7, 'entrance', { spaceId: 'g-entry-east' }),
+    n('e-g-wc', 55.4, 14.9, 'entrance', { spaceId: 'g-wc' }),
+    n('e-g-awc', 55.4, 17.3, 'entrance', { spaceId: 'g-awc' }),
+    n('e-g-lift', 55.4, 19.55, 'entrance', { spaceId: 'g-lift' }),
+    n('e-g-lift-b', 58.5, 18.4, 'entrance', { spaceId: 'g-lift-b' }),
+    n('e-g-lift-w', 5.15, 28.9, 'entrance', { spaceId: 'g-lift-w2', connectorId: 'conn-lift-w', poiId: 'poi-space-g-lift-w' }),
+    n('e-g-core', 55.4, 22.2, 'entrance', { spaceId: 'g-core' }),
+    n('e-g-esc-up', 32.4, 15.25, 'entrance', {
+      spaceId: 'g-escalator',
+      connectorId: 'conn-esc-up',
+      poiId: 'poi-esc-up',
+      accessible: false
+    }),
+    n('e-g-esc-down', 36.4, 15.25, 'entrance', {
+      spaceId: 'g-escalator',
+      connectorId: 'conn-esc-down',
+      poiId: 'poi-esc-down',
+      accessible: false
+    })
+  ],
+  edges: [
+    e('es-1', 'p-s-03', 'p-s-05'),
+    e('es-2', 'p-s-05', 'p-s-10'),
+    e('es-3', 'p-s-10', 'p-s-16'),
+    e('es-4', 'p-s-16', 'p-s-19'),
+    e('es-5', 'p-s-19', 'p-s-26'),
+    e('es-6', 'p-s-26', 'p-s-28'),
+    e('es-7', 'p-s-28', 'p-s-32'),
+    e('es-8', 'p-s-32', 'p-s-34'),
+    e('es-9', 'p-s-34', 'p-s-36'),
+    e('es-9b', 'p-s-36', 'p-s-36b'),
+    e('es-10', 'p-s-36b', 'p-s-40'),
+    e('es-11', 'p-s-40', 'p-s-44'),
+    e('es-12', 'p-s-44', 'p-s-48'),
+    e('es-13', 'p-s-48', 'p-s-52'),
+
+    e('en-1', 'p-n-03', 'p-n-05'),
+    e('en-2', 'p-n-05', 'p-n-10'),
+    e('en-2b', 'p-n-10', 'p-n-12'),
+    e('en-3', 'p-n-12', 'p-n-16'),
+    e('en-4', 'p-n-16', 'p-n-22'),
+    e('en-5', 'p-n-22', 'p-n-28'),
+    e('en-6', 'p-n-28', 'p-n-32'),
+    e('en-7', 'p-n-32', 'p-n-38'),
+    e('en-8', 'p-n-38', 'p-n-40'),
+    e('en-9', 'p-n-40', 'p-n-44'),
+    e('en-10', 'p-n-44', 'p-n-50'),
+    e('en-11', 'p-n-50', 'p-n-52'),
+
+    e('ew-1', 'p-s-05', 'p-w-18'),
+    e('ew-2', 'p-w-18', 'p-w-22'),
+    e('ew-3', 'p-w-22', 'p-w-25'),
+    e('ew-4', 'p-w-25', 'p-w-27'),
+    e('ew-5', 'p-w-27', 'p-w-28'),
+    e('ew-6', 'p-w-28', 'p-n-05'),
+    e('ew-lift', 'p-w-28', 'p-lift-w'),
+    e('ew-lift-e', 'p-lift-w', 'e-g-lift-w'),
+
+    e('ebw-1', 'p-s-28', 'p-bw-22'),
+    e('ebw-2', 'p-bw-22', 'p-n-28'),
+    e('ebe-1', 'p-s-40', 'p-be-22'),
+    e('ebe-2', 'p-be-22', 'p-n-40'),
+
+    e('ee-1', 'p-s-52', 'p-e-14'),
+    e('ee-2', 'p-e-14', 'p-e-22'),
+    e('ee-3', 'p-e-22', 'p-e-28'),
+    e('ee-4', 'p-e-28', 'p-n-52'),
+
+    e('ex-1', 'p-e-14', 'p-lift'),
+    e('ex-2', 'p-lift', 'p-svc'),
+    e('ex-3', 'p-lift', 'e-g-lift'),
+    e('ex-3a', 'p-lift', 'p-apron-w'),
+    e('ex-3b', 'p-apron-w', 'p-lift-apron', { status: 'inactive' }),
+    e('ex-3c', 'p-lift-apron', 'e-g-lift-b', { status: 'inactive' }),
+    e('ex-4', 'p-lift', 'p-wc'),
+    e('ex-5', 'p-wc', 'e-g-wc'),
+    e('ex-6', 'p-wc', 'e-g-awc'),
+    e('ex-7', 'p-svc', 'e-g-core'),
+    e('ex-8', 'p-e-22', 'p-svc'),
+
+    e('ese-1', 'p-s-52', 'p-east-se', { status: 'inactive' }),
+    e('ese-2', 'p-east-se', 'p-east-corner', { status: 'inactive' }),
+    e('ese-3', 'p-east-corner', 'p-east-18'),
+    e('ese-4', 'p-east-18', 'p-east-apron'),
+    e('ese-4b', 'p-east-apron', 'p-lift-apron', { status: 'inactive' }),
+    e('ese-lift-b', 'p-east-apron', 'e-g-lift-b', { status: 'inactive' }),
+    e('ese-5', 'p-east-18', 'p-east-19'),
+    e('ese-6', 'p-east-19', 'p-east-gap-e'),
+    e('ese-7', 'p-east-gap-e', 'p-east-gap'),
+    e('ese-8', 'p-east-gap', 'p-east-20'),
+    e('ese-9', 'p-east-gap', 'p-food'),
+    e('ese-10', 'p-east-gap-e', 'p-east-20'),
+
+    e('ef-1', 'p-e-28', 'p-food'),
+    e('ef-2', 'p-food', 'p-food-n'),
+    e('ef-3', 'p-food-n', 'p-n-52'),
+    e('ef-4', 'p-food', 'p-sweet'),
+    e('ef-4a', 'p-sweet', 'p-east-entry-link'),
+    e('ef-4b', 'p-east-entry-link', 'p-entry-e'),
+    e('ef-5', 'p-entry-e', 'e-g-entry-east'),
+    e('ef-6', 'p-sweet', 'e-g-23'),
+    e('ef-7', 'p-food-n', 'e-g-21'),
+    e('ef-8', 'p-food-n', 'e-g-22'),
+    e('ef-9', 'p-east-18', 'e-g-18'),
+    e('ef-10', 'p-east-19', 'e-g-19'),
+    e('ef-11', 'p-east-20', 'e-g-20'),
+    e('ef-13', 'p-sweet', 'e-g-24'),
+
+    e('ek-1', 'n-kiosk', 'p-s-26'),
+    e('ek-2', 'n-kiosk', 'p-s-28'),
+
+    e('eeg-1', 'p-s-03', 'p-entry'),
+    e('eeg-2', 'p-entry', 'e-g-entry'),
+    e('ees-1', 'p-s-32', 'p-entry-s'),
+    e('ees-2', 'p-entry-s', 'p-entry-s0'),
+    e('ees-3', 'p-entry-s0', 'e-g-entry-south'),
+    e('einf-a', 'p-s-19', 'p-info'),
+    e('einf-b', 'p-info', 'e-g-info'),
+
+    e('ee01', 'p-s-05', 'e-g-01'),
+    e('ee02', 'p-s-10', 'e-g-02'),
+    e('ee03', 'p-s-16', 'e-g-03'),
+    e('ee04', 'p-s-26', 'e-g-04'),
+    e('ee05', 'p-s-36', 'e-g-05'),
+    e('ee06', 'p-s-40', 'e-g-06'),
+    e('ee07', 'p-s-44', 'e-g-07'),
+    e('ee08', 'p-s-48', 'e-g-08'),
+    e('ee09', 'p-n-05', 'e-g-09'),
+    e('ee10', 'p-n-10', 'e-g-10'),
+    e('ee11', 'p-n-28', 'e-g-11'),
+    e('ee12', 'p-n-32', 'e-g-12'),
+    e('ee13', 'p-n-38', 'e-g-13'),
+    e('ee14', 'p-n-44', 'e-g-14'),
+    e('ee15', 'p-n-50', 'e-g-15'),
+    e('ee16', 'p-w-18', 'e-g-16'),
+    e('ee17', 'p-w-25', 'e-g-17'),
+
+    e('eesc-1', 'p-s-32', 'e-g-esc-up'),
+    e('eesc-2', 'p-s-36b', 'e-g-esc-down')
+  ]
+};
+
+export const demoKiosks: MapKiosk[] = [
+  {
+    id: 'kiosk-main',
+    floorId: F,
+    position: [27.4, 14.0],
+    heading: 0,
+    label: 'Buradasınız',
+    routeNodeId: 'n-kiosk',
+    status: 'active'
+  }
+];

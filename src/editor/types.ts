@@ -1,11 +1,26 @@
-import type { MapDocument, MapSpace, Point2D } from '../types';
+import type {
+  FloorArchitecturalDefaults,
+  MapDocument,
+  MapSpace,
+  Point2D,
+  SpaceArchitecturalOverrides
+} from '../types';
+import type { ArchitecturalViewOptions, PartialArchitecturalViewOptions } from '../architectural-view-options';
 
 export interface EditorSpace extends MapSpace {
   type: string;
   externalStoreId?: string;
 }
 
-export type EditorSpaceUpdate = Partial<Pick<EditorSpace, 'id' | 'label' | 'type' | 'categoryId' | 'externalStoreId' | 'height'>>;
+export type EditorSpaceUpdate = Partial<
+  Pick<
+    EditorSpace,
+    'id' | 'label' | 'type' | 'categoryId' | 'externalStoreId' | 'height' | 'entrances'
+  >
+> & {
+  /** `null` = mimari override kaldır (varsayılanı kullan). */
+  architectural?: SpaceArchitecturalOverrides | null;
+};
 
 export interface EditorBackground {
   url: string;
@@ -30,12 +45,26 @@ export type WayfinderEditorEvent =
   | { type: 'detection-completed'; result: DetectionResult }
   | { type: 'document-changed'; document: MapDocument }
   | { type: 'texts-changed'; texts: readonly DetectedText[] }
-  | { type: 'semantic-suggestions-changed'; suggestions: readonly SemanticSuggestion[] };
+  | { type: 'semantic-suggestions-changed'; suggestions: readonly SemanticSuggestion[] }
+  | { type: 'view-options-changed'; viewOptions: ArchitecturalViewOptions }
+  | {
+      type: 'space-architecture-changed';
+      floorId: string;
+      spaceId: string;
+      overrides: SpaceArchitecturalOverrides | null;
+    }
+  | {
+      type: 'floor-architecture-changed';
+      floorId: string;
+      defaults: FloorArchitecturalDefaults | null;
+    };
 
 export type WayfinderEditorEventListener = (event: WayfinderEditorEvent) => void;
 
 export interface WayfinderEditorOptions {
   planExtent?: number;
+  /** SDK → tenant → bu değer; yalnız önizleme oturumu. */
+  previewViewOptions?: PartialArchitecturalViewOptions;
 }
 
 export interface BackgroundChangeOptions { spaces?: 'keep' | 'clear' }
@@ -46,6 +75,9 @@ export type DetectorPreference = 'auto' | 'color' | 'line';
 export interface PlanImageAnalysis { kind: PlanImageKind; colorDiversity: number; averageChroma: number; grayscaleRatio: number }
 export type DetectionConfidence = 'high' | 'review' | 'low';
 export type EditorTool = 'select' | 'polygon' | 'rectangle' | 'ellipse' | 'separation-line' | 'text-label' | 'pan';
+export type EditorDrawingRole='space'|'floor-footprint'|'walkable'|'common-area'|'void'|'restricted'|'service';
+export type EditorLayerId='footprint'|'walkable'|'spaces'|'service'|'voids'|'walls'|'candidates'|'texts';
+export interface EditorLayerState { visible:boolean; locked:boolean }
 export interface SeparationLine { id: string; floorId: string; start: Point2D; end: Point2D; source: 'manual' | 'suggested' }
 
 export type DetectedTextSource = 'vector' | 'ocr' | 'manual';

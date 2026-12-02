@@ -1,0 +1,9 @@
+import {describe,expect,it} from 'vitest';
+import {migrateMapDocumentV1ToV2,normalizeMapDocument} from '../src/map-document';
+import {validateMapDocument} from '../src/validation';
+import type {MapDocumentV1,MapDocumentV2} from '../src/types';
+const v1:MapDocumentV1={schemaVersion:'1.0',mapId:'m',venueId:'v',buildings:[{id:'b',venueId:'v',label:'B'}],floors:[{id:'f',buildingId:'b',label:'F',level:0,elevation:2,unitsPerMeter:10}],categories:[{id:'c',label:'C',color:'#fff'}],spaces:[{id:'s',floorId:'f',label:'S',categoryId:'c',polygon:[[10,10],[20,10],[20,20],[10,20]],height:2}]};
+describe('MapDocument V2',()=>{
+ it('migrates V1 deterministically without mutating input and warns about fallback footprint',()=>{const before=structuredClone(v1),a=migrateMapDocumentV1ToV2(v1),b=normalizeMapDocument(v1);expect(v1).toEqual(before);expect(a).toEqual(b);expect(a.document.schemaVersion).toBe('2.0');expect(a.document.spaces[0]?.geometry?.outer).toEqual(v1.spaces[0]?.polygon);expect(a.document.floors[0]).toMatchObject({elevation:2,unitsPerMeter:10});expect(a.document.floorGeometries[0]?.generatedFallback).toBe(true);expect(a.warnings[0]?.message).toContain('koridorları temsil etmeyen');});
+ it('validates holes, self intersections and duplicate ids with paths',()=>{const base=migrateMapDocumentV1ToV2(v1).document;const outside:MapDocumentV2={...base,floorGeometries:[{floorId:'f',footprint:{outer:[[0,0],[30,0],[30,30],[0,30]],holes:[[[40,40],[41,40],[41,41]]]},voids:[]}]};expect(()=>validateMapDocument(outside)).toThrow('holes[0] footprint dışında');const crossing:MapDocumentV2={...base,floorGeometries:[{floorId:'f',footprint:{outer:[[0,0],[10,10],[0,10],[10,0]],holes:[]},voids:[]}]};expect(()=>validateMapDocument(crossing)).toThrow();expect(()=>validateMapDocument({...base,spaces:[...base.spaces,{...base.spaces[0]!}]})).toThrow('duplicate id');});
+});

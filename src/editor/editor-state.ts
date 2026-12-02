@@ -1,19 +1,46 @@
-import type { MapDocument, Point2D } from '../types';
+import type {
+  FloorArchitecturalDefaults,
+  FloorSurface,
+  MapDocument,
+  MapDocumentV2,
+  MapFloor,
+  MapWall,
+  Point2D,
+  PolygonGeometry,
+  SpaceArchitecturalOverrides
+} from '../types';
+import { sanitizeFloorArchitectural, sanitizeSpaceArchitectural } from '../architectural-overrides';
+import { normalizeMapDocument } from '../map-document';
 import type { EditorSpace, EditorSpaceUpdate } from './types';
 
-interface Snapshot { spaces: EditorSpace[]; selectedSpaceId: string | null }
+interface Snapshot {
+  spaces: EditorSpace[];
+  selectedSpaceId: string | null;
+  floors: readonly MapFloor[];
+  floorGeometries: MapDocumentV2['floorGeometries'];
+  surfaces: readonly FloorSurface[];
+  walls: readonly MapWall[];
+}
 
-export function createEmptyMapDocument(mapId = 'new-map', venueId = 'new-venue'): MapDocument {
+export function createEmptyMapDocument(mapId = 'new-map', venueId = 'new-venue'): MapDocumentV2 {
   return {
-    schemaVersion: '1.0', mapId, venueId,
+    schemaVersion: '2.0', mapId, venueId,
     buildings: [{ id: 'building-1', venueId, label: 'Ana bina' }],
     floors: [{ id: 'floor-1', buildingId: 'building-1', label: 'Zemin kat', level: 0 }],
-    categories: [{ id: 'default', label: 'Genel', color: '#57a674' }], spaces: []
+    categories: [{ id: 'default', label: 'Genel', color: '#57a674' }],
+    spaces: [],
+    floorGeometries: [],
+    surfaces: [],
+    walls: [],
+    pois: [],
+    connectors: [],
+    routingGraph: { nodes: [], edges: [] },
+    kiosks: []
   };
 }
 
 export class EditorState {
-  document: MapDocument | null = null;
+  document: MapDocumentV2 | null = null;
   floorId: string | null = null;
   selectedSpaceId: string | null = null;
   drawing: Point2D[] = [];
@@ -22,9 +49,13 @@ export class EditorState {
   private redoStack: Snapshot[] = [];
 
   load(document: MapDocument): void {
-    this.document = structuredClone(document);
-    this.spaces = document.spaces.map((space) => ({ ...structuredClone(space), type: space.type ?? 'space', externalStoreId: space.externalStoreId ?? space.storeId }));
-    this.floorId = document.floors[0]?.id ?? null;
+    this.document = normalizeMapDocument(document).document;
+    this.spaces = this.document.spaces.map((space) => ({
+      ...structuredClone(space),
+      type: space.type ?? 'space',
+      externalStoreId: space.externalStoreId ?? space.storeId
+    }));
+    this.floorId = this.document.floors[0]?.id ?? null;
     this.selectedSpaceId = null;
     this.drawing = [];
     this.undoStack = [];
@@ -81,11 +112,48 @@ export class EditorState {
     if (update.categoryId !== undefined && !this.document?.categories.some(({ id }) => id === update.categoryId)) throw new Error(`Unknown categoryId "${update.categoryId}".`);
     if (update.height !== undefined && (!Number.isFinite(update.height) || update.height <= 0)) throw new Error('Space height must be positive.');
     const snapshot = this.snapshot();
-    const updated = { ...this.spaces[index]!, ...update };
+    const current = this.spaces[index]!;
+    const { architectural, ...rest } = update;
+    const updated: EditorSpace = { ...current, ...rest };
+    if (architectural === null) delete updated.architectural;
+    else if (architectural !== undefined) {
+      const sanitized = sanitizeSpaceArchitectural(architectural);
+      if (sanitized) updated.architectural = sanitized;
+      else delete updated.architectural;
+    }
     this.spaces[index] = updated;
     this.selectedSpaceId = updated.id;
     this.commit(snapshot);
     return structuredClone(updated);
+  }
+
+  setSpaceArchitecture(spaceId: string, overrides: SpaceArchitecturalOverrides | null): EditorSpace {
+    return this.updateSpace(spaceId, { architectural: overrides });
+  }
+
+  setFloorArchitecture(floorId: string, defaults: FloorArchitecturalDefaults | null): MapFloor {
+    this.assertLoaded();
+    const index = this.document!.floors.findIndex((floor) => floor.id === floorId);
+    if (index < 0) throw new Error(`Unknown floorId "${floorId}".`);
+    const snapshot = this.snapshot();
+    const current = this.document!.floors[index]!;
+    const next: MapFloor = { ...current };
+    if (defaults === null) delete next.architectural;
+    else {
+      const sanitized = sanitizeFloorArchitectural({
+        ...current.architectural,
+        ...defaults
+      });
+      if (sanitized) next.architectural = sanitized;
+      else delete next.architectural;
+    }
+    this.document!.floors = this.document!.floors.map((floor, i) => (i === index ? next : floor));
+    this.commit(snapshot);
+    return structuredClone(next);
+  }
+
+  getFloorArchitecture(floorId: string): FloorArchitecturalDefaults | undefined {
+    return structuredClone(this.document?.floors.find((floor) => floor.id === floorId)?.architectural);
   }
 
   deleteSpace(spaceId: string): void {
@@ -107,8 +175,19 @@ export class EditorState {
 
   addSpace(polygon: readonly Point2D[], properties: EditorSpaceUpdate = {}): EditorSpace {
     this.drawing = polygon.map(([x, y]) => [x, y]);
-    const created = this.finishPolygon(), index = this.spaces.findIndex(({ id }) => id === created.id);
-    this.spaces[index] = { ...this.spaces[index]!, ...properties };
+    const created = this.finishPolygon();
+    const index = this.spaces.findIndex(({ id }) => id === created.id);
+    const { architectural, ...rest } = properties;
+    this.spaces[index] = {
+      ...this.spaces[index]!,
+      ...rest,
+      ...(architectural === null
+        ? {}
+        : architectural !== undefined
+          ? { architectural: sanitizeSpaceArchitectural(architectural) }
+          : {})
+    };
+    if (architectural === null) delete this.spaces[index]!.architectural;
     this.selectedSpaceId = this.spaces[index]!.id;
     return structuredClone(this.spaces[index]!);
   }
@@ -135,6 +214,45 @@ export class EditorState {
     return unitsPerMeter;
   }
 
+  setFloorFootprint(geometry: PolygonGeometry): void {
+    this.assertLoaded();
+    const before = this.snapshot();
+    const floorId = this.floorId!;
+    const entry = {
+      floorId,
+      footprint: structuredClone(geometry),
+      voids: this.document!.floorGeometries.find((g) => g.floorId === floorId)?.voids ?? []
+    };
+    this.document!.floorGeometries = [...this.document!.floorGeometries.filter((g) => g.floorId !== floorId), entry];
+    this.commit(before);
+  }
+
+  addSurface(surface: FloorSurface): void {
+    this.assertLoaded();
+    const before = this.snapshot();
+    this.document!.surfaces = [...this.document!.surfaces, structuredClone(surface)];
+    this.commit(before);
+  }
+
+  addVoid(geometry: PolygonGeometry): void {
+    this.assertLoaded();
+    const before = this.snapshot();
+    const floorId = this.floorId!;
+    const current = this.document!.floorGeometries.find((g) => g.floorId === floorId);
+    if (!current) throw new Error('Önce kat dış sınırını çizin.');
+    this.document!.floorGeometries = this.document!.floorGeometries.map((g) =>
+      g.floorId === floorId ? { ...g, voids: [...g.voids, structuredClone(geometry)] } : g
+    );
+    this.commit(before);
+  }
+
+  addWall(wall: MapWall): void {
+    this.assertLoaded();
+    const before = this.snapshot();
+    this.document!.walls = [...this.document!.walls, structuredClone(wall)];
+    this.commit(before);
+  }
+
   undo(): boolean { return this.restoreFrom(this.undoStack, this.redoStack); }
   redo(): boolean { return this.restoreFrom(this.redoStack, this.undoStack); }
   get canUndo(): boolean { return this.undoStack.length > 0; }
@@ -142,7 +260,7 @@ export class EditorState {
   get selectedSpace(): EditorSpace | null { return structuredClone(this.spaces.find((space) => space.id === this.selectedSpaceId) ?? null); }
   get visibleSpaces(): EditorSpace[] { return this.spaces.filter((space) => space.floorId === this.floorId).map((space) => structuredClone(space)); }
 
-  exportDocument(): MapDocument {
+  exportDocument(): MapDocumentV2 {
     this.assertLoaded();
     return {
       ...structuredClone(this.document!),
@@ -150,17 +268,43 @@ export class EditorState {
     };
   }
 
-  private snapshot(): Snapshot { return { spaces: structuredClone(this.spaces), selectedSpaceId: this.selectedSpaceId }; }
-  private commit(before: Snapshot): void { this.undoStack.push(before); this.redoStack = []; }
+  private snapshot(): Snapshot {
+    return {
+      spaces: structuredClone(this.spaces),
+      selectedSpaceId: this.selectedSpaceId,
+      floors: structuredClone(this.document?.floors ?? []),
+      floorGeometries: structuredClone(this.document?.floorGeometries ?? []),
+      surfaces: structuredClone(this.document?.surfaces ?? []),
+      walls: structuredClone(this.document?.walls ?? [])
+    };
+  }
+
+  private commit(before: Snapshot): void {
+    this.undoStack.push(before);
+    this.redoStack = [];
+  }
+
   private restoreFrom(source: Snapshot[], target: Snapshot[]): boolean {
     const next = source.pop();
     if (!next) return false;
     target.push(this.snapshot());
     this.spaces = structuredClone(next.spaces);
     this.selectedSpaceId = next.selectedSpaceId;
+    this.document!.floors = structuredClone(next.floors);
+    this.document!.floorGeometries = structuredClone(next.floorGeometries);
+    this.document!.surfaces = structuredClone(next.surfaces);
+    this.document!.walls = structuredClone(next.walls);
     this.drawing = [];
     return true;
   }
-  private nextSpaceId(): string { let index = this.spaces.length + 1; while (this.spaces.some(({ id }) => id === `space-${index}`)) index += 1; return `space-${index}`; }
-  private assertLoaded(): void { if (!this.document) throw new Error('Load a map document first.'); }
+
+  private nextSpaceId(): string {
+    let index = this.spaces.length + 1;
+    while (this.spaces.some(({ id }) => id === `space-${index}`)) index += 1;
+    return `space-${index}`;
+  }
+
+  private assertLoaded(): void {
+    if (!this.document) throw new Error('Load a map document first.');
+  }
 }

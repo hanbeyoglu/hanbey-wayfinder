@@ -12,7 +12,7 @@ function drawTriangle(state: EditorState): void {
 describe('EditorState', () => {
   it('creates an empty backwards-compatible map document', () => {
     const document = createEmptyMapDocument('empty-map', 'venue-x');
-    expect(document).toMatchObject({ schemaVersion: '1.0', mapId: 'empty-map', venueId: 'venue-x', spaces: [] });
+    expect(document).toMatchObject({ schemaVersion: '2.0', mapId: 'empty-map', venueId: 'venue-x', spaces: [], floorGeometries: [], surfaces: [], walls: [] });
     expect(document.floors[0]?.unitsPerMeter).toBeUndefined();
   });
   it('creates and cancels polygons without persisting screen pixels', () => {
@@ -70,7 +70,7 @@ describe('EditorState', () => {
     const created = state.finishPolygon();
     state.updateSpace(created.id, { categoryId: 'food', externalStoreId: 'commerce-store-8' });
     const exported = state.exportDocument();
-    expect(exported.schemaVersion).toBe('1.0');
+    expect(exported.schemaVersion).toBe('2.0');
     expect(exported.venueId).toBe(sampleMap.venueId);
     expect(exported.spaces[0]).toMatchObject({ floorId: 'north-l0', categoryId: 'food', externalStoreId: 'commerce-store-8' });
     expect(exported.spaces[0]?.storeId).toBeUndefined();
@@ -92,4 +92,6 @@ describe('EditorState', () => {
     expect(state.setFloorScale([0, 0], [20, 0], 10)).toBe(2);
     expect(state.exportDocument().floors[0]?.unitsPerMeter).toBe(2);
   });
+
+  it('stores semantic footprint, void, surfaces and walls in V2 history',()=>{const state=new EditorState();state.load(createEmptyMapDocument());state.setFloorFootprint({outer:[[0,0],[20,0],[20,20],[0,20]],holes:[]});state.addVoid({outer:[[8,8],[12,8],[12,12],[8,12]],holes:[]});state.addSurface({id:'walk',floorId:'floor-1',type:'walkable',geometry:{outer:[[1,1],[19,1],[19,7],[1,7]],holes:[]}});state.addWall({id:'wall',floorId:'floor-1',points:[[0,0],[20,0]],height:1,thickness:.1,type:'structural'});expect(state.exportDocument()).toMatchObject({schemaVersion:'2.0',surfaces:[{id:'walk'}],walls:[{id:'wall'}]});expect(state.exportDocument().floorGeometries[0]?.voids).toHaveLength(1);state.undo();expect(state.exportDocument().walls).toHaveLength(0);state.redo();expect(state.exportDocument().walls).toHaveLength(1);});
 });

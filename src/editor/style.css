@@ -61,6 +61,14 @@
 .wayfinder-editor__texts article, .wayfinder-editor__suggestion { display: grid; gap: 6px; padding: 10px; border: 1px solid #d8ddd9; border-radius: 8px; background: #fff; font-size: 11px; }
 .wayfinder-editor__texts button { padding: 5px 7px; border: 1px solid #cfd3cb; border-radius: 6px; background: #fff; cursor: pointer; }
 .wayfinder-editor__semantic-warning { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px; border-radius: 8px; background: #fff4df; color: #633d08; font-size: 11px; }
+.wayfinder-editor__arch { margin-top: 14px; padding-top: 12px; border-top: 1px solid #d8ddd4; }
+.wayfinder-editor__arch summary { cursor: pointer; font-size: 13px; font-weight: 700; margin-bottom: 10px; }
+.wayfinder-editor__arch label { display: grid; gap: 6px; }
+.wayfinder-editor__arch input[type="range"] { width: 100%; }
+.wayfinder-editor__arch-check { display: flex !important; align-items: center; gap: 8px; text-transform: none; letter-spacing: 0; font-size: 12px !important; }
+.wayfinder-editor__floor-arch { margin-top: 12px; padding-top: 10px; border-top: 1px dashed #d0d5cc; }
+.wayfinder-editor__layers { padding: 10px 14px; border-inline: 1px solid #d5d8d0; background: #f3f5f0; display: grid; gap: 8px; }
+.wayfinder-editor__layers summary { cursor: pointer; font-weight: 700; }
 @media (max-width: 720px) {
   .wayfinder-editor__toolbar { flex-wrap: wrap; }
   .wayfinder-editor__toolbar-spacer { display: none; }
