@@ -49,10 +49,56 @@ jobs:
       - name: Build package
         run: npm run build
 
-      - name: Inspect package contents
-        run: npm pack --dry-run --json
+      - name: Verify package contents and every export target
+        run: npm run verify:package
 
       - name: Publish package
         run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install published package and verify runtime, CSS, and types
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          consumer_dir="$RUNNER_TEMP/wayfinder-consumer"
+          package_version="$(node -p "require('./package.json').version")"
+          mkdir -p "$consumer_dir"
+          cd "$consumer_dir"
+          printf '%s\n' '{"name":"wayfinder-consumer-smoke-test","private":true,"type":"module"}' > package.json
+          printf '%s\n' \
+            '@hanbeyoglu:registry=https://npm.pkg.github.com' \
+            '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > .npmrc
+          npm install --no-save "@hanbeyoglu/wayfinder@$package_version" three@^0.179.1 typescript@^5.8.3
+          cat > verify.mjs <<'EOF'
+          import { WayfinderMap } from '@hanbeyoglu/wayfinder';
+          import { WayfinderEditor, createEmptyMapDocument } from '@hanbeyoglu/wayfinder/editor';
+          import { readFile } from 'node:fs/promises';
+
+          if (![WayfinderMap, WayfinderEditor, createEmptyMapDocument].every((value) => typeof value === 'function')) {
+            throw new Error('Root/editor runtime exports are missing');
+          }
+          for (const specifier of ['@hanbeyoglu/wayfinder/style.css', '@hanbeyoglu/wayfinder/editor/style.css']) {
+            const url = import.meta.resolve(specifier);
+            if (!(await readFile(new URL(url), 'utf8')).trim()) throw new Error(`Empty CSS output: ${specifier}`);
+          }
+          EOF
+          cat > consumer.ts <<'EOF'
+          import { WayfinderMap, type MapDocumentV2 } from '@hanbeyoglu/wayfinder';
+          import { WayfinderEditor, createEmptyMapDocument } from '@hanbeyoglu/wayfinder/editor';
+          import '@hanbeyoglu/wayfinder/style.css';
+          import '@hanbeyoglu/wayfinder/editor/style.css';
+
+          const document: MapDocumentV2 = createEmptyMapDocument('mall-map', 'mall-tenant');
+          let map!: WayfinderMap;
+          let editor!: WayfinderEditor;
+          map.load(document);
+          editor.load(document);
+          EOF
+          printf '%s\n' 'declare module "*.css";' > types.d.ts
+          cat > tsconfig.json <<'EOF'
+          {"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","strict":true,"skipLibCheck":true,"noEmit":true},"include":["consumer.ts","types.d.ts"]}
+          EOF
+          node verify.mjs
+          ./node_modules/.bin/tsc -p tsconfig.json

@@ -1,6 +1,6 @@
 {
   "name": "@hanbeyoglu/wayfinder",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-independent Three.js indoor mapping core",
   "type": "module",
   "repository": {
@@ -36,6 +36,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && tsc -p tsconfig.build.json",
+    "verify:package": "node scripts/verify-package.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
